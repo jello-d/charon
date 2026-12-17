@@ -343,7 +343,23 @@ do_unmount() {
   # its husk behind is what stopped the next start from mounting. A dead or
   # stuck mount is detached LAZILY, since its daemon cannot take part in an
   # ordinary unmount, and a plain unmount of a stuck one could itself wait.
-  case $(endpoint_state "$MOUNTPOINT") in
+  _ues=$(endpoint_state "$MOUNTPOINT")
+  # NOT OURS TO TAKE DOWN. systemd runs ExecStop also when the main process
+  # exits by itself, and then gives it no MAINPID (measured, systemd 259). Our
+  # main process is the mount's daemon, so if it is gone while a daemon still
+  # holds the mountpoint, that daemon belongs to someone else: the start that
+  # found it "already mounted" exited 0, and this stop then unmounted the live
+  # ~/gdrive under a stray instance (2026-12-16). A dead husk has no owner
+  # and is still cleared below. By hand (no INVOCATION_ID) nothing changes.
+  if [ -n "${INVOCATION_ID:-}" ] && [ -z "${MAINPID:-}" ]; then
+    case $_ues in
+      live|stuck)
+        log_warn "$MOUNTPOINT is held by a daemon this unit did not start;"\
+                 "leaving it mounted"
+        return 0 ;;
+    esac
+  fi
+  case $_ues in
     none)
       log_info "mountpoint not mounted: $MOUNTPOINT"
       return 0 ;;
