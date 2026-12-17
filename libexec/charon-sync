@@ -1487,10 +1487,37 @@ setup_systemd_units() {
 # rclone-only and blind to which source a profile actually uses. A provider
 # that cannot bulk-copy (PROVIDER=none) is not a failure: seeding is an
 # optimisation, and the reconciler populates the cache on its first pass.
+# A SEED AGAINST A MOUNT THAT IS BEHIND MANUFACTURES WEDGES. The seed copies
+# from the remote's API, the passes compare the cache with the MOUNT, so a
+# file the mount does not show yet reaches the cache, the next pass tries to
+# upload it over the copy already on the remote, and fails "Destination
+# updated during synchronization" (manifold, 2026-11-16: three files, a
+# FORGOTTEN_ARCHIVE wedge). So the mount's freshness is TESTED first, once
+# per source per process, and a STALE mount (not healed) skips the seed: the
+# timers populate the cache once the mount catches up. Untestable proceeds:
+# an absent measurement is not evidence of a problem. The test writes one
+# tiny file at the remote root, the same write the daily audit makes.
+_SEED_FRESH_OK=; _SEED_FRESH_NO=
+seed_freshness_ok() {   # <source> -> 0 seed, 1 do not
+  case " $_SEED_FRESH_OK " in *" $1 "*) return 0 ;; esac
+  case " $_SEED_FRESH_NO " in *" $1 "*) return 1 ;; esac
+  _sfr=0; audit_freshness "$1" || _sfr=$?
+  if [ "$_sfr" = 1 ]; then
+    _SEED_FRESH_NO="$_SEED_FRESH_NO $1"
+    log_warn "NOT seeding from source '$1': its mount is behind the remote,"\
+             "and a seed now would hand the next pass files the mount cannot"\
+             "see yet. The timers populate the cache once it catches up."
+    return 1
+  fi
+  _SEED_FRESH_OK="$_SEED_FRESH_OK $1"
+  return 0
+}
+
 seed_profile() {   # <profile> <subtree>
   _ss=$(profile_source_name "$1"); [ -n "$_ss" ] || return 0
   _sc=$(source_get "$_ss" CACHE_ROOT); [ -n "$_sc" ] || return 0
   [ -n "$2" ] || return 0
+  seed_freshness_ok "$_ss" || return 0
   "$CHARON_LIBEXEC/charon-source" seed "$_ss" "$2" "$_sc/$2" || {
     log_warn "seed of '$2' incomplete (offline or rate-limited; the timers"\
              "will finish it later)"
@@ -3143,8 +3170,8 @@ audit_freshness() {   # <source>
     if flock -n 9 2>/dev/null; then
       "$CHARON_LIBEXEC/charon-source" freshness "$1" --heal
     else
-      log_warn "audit: a sync holds the lock, so a stale mount for '$1'"\
-               "would only be reported, not restarted, this time"
+      log_warn "a sync holds the lock, so a stale mount for '$1' would only"\
+               "be reported, not restarted, this time"
       "$CHARON_LIBEXEC/charon-source" freshness "$1"
     fi
   )

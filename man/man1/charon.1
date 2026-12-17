@@ -37,6 +37,14 @@ cold reconcile over a network filesystem. It excludes the paths charon itself
 creates and never treats as content (Unison transfer temps, the trait probe's
 scratch directory), so a seed does not pull charon's own litter down into the
 cache.
+.IP
+Before seeding from an rclone source it tests that source's freshness (see
+.BR "charon source freshness" ;
+once per source per run). A mount that is BEHIND the remote is not seeded
+from: the seed would hand the next pass files the mount cannot see yet, and
+that pass would wedge trying to upload them. The seed is skipped with a
+warning, not failed; the timers populate the cache once the mount catches up.
+A mount that cannot be tested is seeded from as before.
 .TP
 .B charon sweep " " [-n] " " [profile]
 The BACKSTOP sweep of Unison transfer temps
