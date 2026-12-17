@@ -221,16 +221,19 @@ indefinitely, because the attempt never succeeds so Unison never commits the
 archive so the next pass repeats it. When the same set of paths has failed this
 many COMPLETED passes running (counted PER PATH, so one path reaches the
 threshold on its own history whatever its neighbours do) charon drops those
-paths' transfer temps so the
-next pass starts clean: a stranded temp is itself enough to cause this, a temp
-is never content, and one that has had this many chances has demonstrably not
-helped. Where there is no temp to drop (a scan failure has none) it says
-so rather than claiming an intervention it cannot make, which is itself the
-signal that the fault needs a human. An interrupted or timed-out pass does not
-count towards the streak, so a genuinely resuming large transfer never reaches
-the threshold. It acts once per
-fault and never touches the Unison archive, whose rebuild would cost far more
-than a re-transfer.
+paths' transfer temps so the next pass starts clean: a stranded temp is itself
+enough to cause this, a temp is never content, and one that has had this many
+chances has demonstrably not helped. A path that is identical on both replicas
+but missing from the archive (a forgotten archive entry, which no temp drop can
+reach) is rescanned on its own, which commits the entry; that rescan is an
+ordinary pass scoped to one path, under the same lock, sleep handling and
+pull-only rules. Where there is neither a temp to drop nor a forgotten entry (a
+scan failure has neither) it says so rather than claiming an intervention it
+cannot make, which is itself the signal that the fault needs a human. An
+interrupted or timed-out pass does not count towards the streak, so a genuinely
+resuming large transfer never reaches the threshold. It acts once per fault and
+never discards or rebuilds the Unison archive, whose rebuild would cost far
+more than a re-transfer.
 .IP
 Whichever it does, it NAMES THE CAUSE. A streak means the fault is not
 healing, which is not the same as a stale temp being why, and dropping a temp

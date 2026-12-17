@@ -1984,26 +1984,57 @@ unwedge_profile() {   # <profile>
   # a wide fault would otherwise flood the journal with near-identical prose.
   _uwv=$(wedge_verdict "$1" "$(printf '%s\n' "$2" | head -1)" 2>/dev/null) \
     || _uwv=
-  if [ "$_uwk" -eq 0 ]; then
-    log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running and"\
-             "charon has NOTHING it can do: there are no transfer temps to"\
-             "drop, so this is not a stale-temp wedge and it needs a human."\
-             "Paths: $_uwl${_uwv:+ -> $_uwv}"
-    return 0
+  # TWO LEVERS, in this order. The temp drop does not ask the class: a temp is
+  # never content, so dropping one is harmless even where it is not the cause.
+  # The RESCAN does ask, and only for FORGOTTEN_ARCHIVE (see rescan_forgotten).
+  if [ "$_uwk" -gt 0 ]; then
+    log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running;"\
+             "dropping $_uwk transfer temp(s) so the next pass starts clean"\
+             "(a temp is never content, and these have had $_uwa chances to"\
+             "help): $_uwl${_uwv:+ -> $_uwv}"
+    sweep_settled "$1" "$2" unwedge
   fi
-  # THE DROP IS UNCHANGED, DELIBERATELY, even when the class says a temp is not
-  # the cause. This increment only teaches charon to SAY what the wedge is; it
-  # does not let that verdict gate an action yet, because a classifier whose
-  # accuracy nobody has watched in production is not a thing to hand a delete
-  # to. Dropping a temp for, say, a FORGOTTEN_ARCHIVE path is useless but
-  # harmless (a temp is never content and the next pass re-strands it anyway).
-  # Gating this on the class, and escalating to the scoped rescan when the
-  # streak keeps climbing past an attempted remedy, is the NEXT increment.
-  log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running;"\
-           "dropping $_uwk transfer temp(s) so the next pass starts clean (a"\
-           "temp is never content, and these have had $_uwa chances to help):"\
-           "$_uwl${_uwv:+ -> $_uwv}"
-  sweep_settled "$1" "$2" unwedge
+  rescan_forgotten "$1" "$2" && return 0
+  [ "$_uwk" -gt 0 ] && return 0
+  log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running and"\
+           "charon has NOTHING it can do: there are no transfer temps to"\
+           "drop and no forgotten archive entry to rescan, so it needs a"\
+           "human. Paths: $_uwl${_uwv:+ -> $_uwv}"
+  return 0
+}
+
+# AN ARCHIVE THAT FORGOT A PATH IS CLEARED BY A SCOPED RESCAN, and nothing
+# else charon could do reaches it. FORGOTTEN_ARCHIVE means the path is on BOTH
+# replicas with the same size and mtime while the archive has no entry, so
+# every pass retries a create that can never succeed (manifestor, 2026-11-05:
+# eight passes, and the temp drop announced an intervention and changed
+# nothing). A rescan of just that path commits the entry. It is a real unison
+# pass, under the same lock, sleep supervision and pull-only flags as any
+# other, so it can do nothing a normal pass could not; if the two copies were
+# not in fact identical it resolves them exactly as a pass would. 0 when it
+# rescanned something, 1 when no path was in this class.
+rescan_forgotten() {   # <profile> <paths, one per line>
+  _rfl=$(printf '%s\n' "$2" | while IFS= read -r _rfp; do
+      [ -n "$_rfp" ] || continue
+      _rff=$(wedge_facts "$1" "$_rfp")
+      # shellcheck disable=SC2086  # the four facts are single words BY CONTRACT
+      [ "$(wedge_class $_rff)" = FORGOTTEN_ARCHIVE ] && printf '%s\n' "$_rfp"
+    done)
+  [ -n "$_rfl" ] || return 1
+  log_warn "profile '$1': $(printf '%s\n' "$_rfl" | wc -l | tr -d ' ')"\
+           "path(s) are identical on both sides but missing from the archive;"\
+           "rescanning each on its own to commit the entry"
+  printf '%s\n' "$_rfl" | while IFS= read -r _rfp; do
+    _rfr=0
+    run_unison_guarded "charon-$1" "" "" "$(profile_source_name "$1")" \
+      "$_rfp" || _rfr=$?
+    if [ "$_rfr" = 0 ]; then
+      log_warn "  '$_rfp': archive entry committed; the next pass should pass"
+    else
+      log_warn "  '$_rfp': the rescan exited $_rfr, so this needs a human:"\
+               "$(wedge_remedy FORGOTTEN_ARCHIVE "$1" "$_rfp")"
+    fi
+  done
   return 0
 }
 
@@ -2541,11 +2572,12 @@ push_safe_to_authorise() {   # <profile>
   return 1
 }
 
-run_unison_guarded() {   # <unison-profile> [capture] [sleep-marker] [source]
+run_unison_guarded() {   # <unison-profile> [capture] [marker] [source] [path]
   _up=$1
   _ucap=${2:-}
   _umark=${3:-}
   _usrc=${4:-}
+  _upath=${5:-}
   # Tell unison WHERE the profile is. charon has always had UNISON_DIR for
   # where it WRITES profiles, but never passed it on, so the two agreed only
   # because both default to ~/.unison. Override UNISON_DIR and charon would
@@ -2563,6 +2595,8 @@ run_unison_guarded() {   # <unison-profile> [capture] [sleep-marker] [source]
       set -- "$@" -nocreation "$CHARON_PULL_ONLY_ROOT" \
                   -noupdate "$CHARON_PULL_ONLY_ROOT"
     fi
+    # A SCOPED pass (the unwedge's rescan): the same guards, one path.
+    [ -z "$_upath" ] || set -- "$@" -path "$_upath"
   if $_inh --why="charon-sync probe" true 2>/dev/null; then
     run_teed "$_ucap" $_inh \
       --why="unison $_up: ended before sleep, so it cannot block the freeze" \
