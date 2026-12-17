@@ -172,7 +172,7 @@ _midrun() {   # <unique-secs> <child-script>
   rm -f "$T/mark" "$T/sleeping"
   ( sleep 0.6; : > "$T/sleeping" ) &
   _t0=$(_now)
-  supervise_sleep "$T/mark" "" timeout 60 sh -c "$2"; _mr=$?
+  supervise_sleep "$T/mark" "" timeout 60 sh -c "$2" 2>"$T/mid.err"; _mr=$?
   _el=$(( $(_now) - _t0 ))
   rm -f "$T/sleeping"
   if _alive "$1"; then _reap "$1"
@@ -180,6 +180,10 @@ _midrun() {   # <unique-secs> <child-script>
   [ -e "$T/mark" ] || fail "the watcher ended the command but left no marker,
   so the caller would record it as a FAILURE"
   [ "$_mr" != 0 ] || fail "an ended command reported success"
+  # The SHELL's own job report ("Killed", "Terminated") is noise in the
+  # journal: charon already says what it did, in its own words.
+  grep -qxE 'Killed|Terminated' "$T/mid.err" \
+    && fail "the shell reported the ended job: $(cat "$T/mid.err")" || :
   # Under 0.6 (flip) + poll + grace + slack. Far under the child's own 40s.
   [ "$_el" -lt 6 ] || fail "ending the command took ${_el}s"
 }

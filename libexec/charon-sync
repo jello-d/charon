@@ -2334,12 +2334,16 @@ supervise_sleep() {   # <marker-file> <source|""> <cmd...>
   ) &
   _svw=$!
   _svr=0
-  wait "$_svp" || _svr=$?
+  # 2>/dev/null: when a job dies by a signal, dash's `wait` prints "Killed"
+  # or "Terminated" on ITS OWN stderr, a bare line in the journal after every
+  # pass ended for a suspend. The status still comes back, and charon reports
+  # it in its own words.
+  wait "$_svp" 2>/dev/null || _svr=$?
   # A trapped signal ends `wait` early with 128+n while the command is still
   # being torn down; wait again so the status returned is the COMMAND's.
   if kill -0 "$_svp" 2>/dev/null; then
     _svr=0
-    wait "$_svp" || _svr=$?
+    wait "$_svp" 2>/dev/null || _svr=$?
   fi
   trap - INT TERM HUP
   # IF THE WATCHER IS INTERVENING, LET IT FINISH. The command it killed is
