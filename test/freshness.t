@@ -47,6 +47,9 @@ export CHARON_STATE=$T/state
 export CHARON_TRAITS_DIR=$T/st
 export RCLONE_CONFIG=$T/rclone.conf
 export CHARON_FRESH_BOUND=4
+# The record keeps the suspend count it was measured at (wake.t's trigger).
+export CHARON_SUSPEND_STATS=$T/stats
+mkdir -p "$T/stats"; echo 7 > "$T/stats/success"; echo 2 > "$T/stats/fail"
 mkdir -p "$T/cfg/sources.d" "$T/state" "$T/st" "$T/src" "$T/bin"
 : > "$T/pids"
 cat > "$RCLONE_CONFIG" <<EOF
@@ -109,6 +112,8 @@ _fs fresh >"$T/o1" 2>&1; rc=$?
 [ "$(_rec fresh RESULT)" = fresh ] || fail "fresh record says $(_rec fresh \
   RESULT)"
 [ "$(_litter)" = 0 ] || fail "the freshness file was left on the remote"
+[ "$(_rec fresh SUSPENDS)" = 9 ] || fail "the record does not keep the" \
+  "suspend count it was measured at: [$(_rec fresh SUSPENDS)]"
 
 # ----------------------------------------------------------------- part 2 ----
 # A mount that does NOT see changes reads STALE. Freshly mounted with a long

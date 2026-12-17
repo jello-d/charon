@@ -102,7 +102,12 @@ listing the root through the mount so the mount has it cached, and watches for
 it through the mount; then deletes it. A mount that does not see it is STALE.
 When no sync pass holds the lock, the audit restarts charon's own mount and
 tests again; otherwise it only reports, and the next audit heals. This is the
-one write the audit makes, which is why it runs daily and never per pass. See
+one write the audit makes, which is why it runs daily and not on every pass.
+The same test also runs on the first pass after the machine has suspended
+(the record keeps the suspend count it was measured at), because a mount
+carried across a suspend is the likeliest to have gone stale; that pass holds
+the sync lock, so it may restart the mount before it syncs. A pass never runs
+the test before the audit has recorded one. See
 .BR "charon source freshness" .
 .TP
 .B charon plan " " [profile]
@@ -571,7 +576,8 @@ the profiles: what to reconcile, and with what policy.
 .I ~/.local/state/charon/freshness/<source>
 the last freshness test of a mount: when, whether a change on the remote
 reached it (fresh, stale, healed after a restart, or untestable), how long it
-took, and why. A stale mount that was not healed is a FAULT in
+took, why, and the suspend count at the time. A stale mount that was not
+healed is a FAULT in
 .BR "charon check" ,
 with the restart command.
 .TP

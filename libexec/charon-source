@@ -768,8 +768,9 @@ do_freshness() {   # <source> [--heal]
   fi
   _fsf=$(fresh_file "$1")
   mkdir -p "${_fsf%/*}" || return 2
-  printf 'CHECKED=%s\nRESULT=%s\nDELAY=%s\nDETAIL=%s\n' "$(date +%s)" \
-    "$_fsres" "${FM_DELAY:-}" "${FM_DETAIL:-}" >"$_fsf.tmp" \
+  printf 'CHECKED=%s\nRESULT=%s\nDELAY=%s\nDETAIL=%s\nSUSPENDS=%s\n' \
+    "$(date +%s)" "$_fsres" "${FM_DELAY:-}" "${FM_DETAIL:-}" \
+    "$(suspend_attempts)" >"$_fsf.tmp" \
     && mv -f "$_fsf.tmp" "$_fsf"
   case $_fsres in
     fresh)  log_info "source '$1': a remote change reached the mount in"\

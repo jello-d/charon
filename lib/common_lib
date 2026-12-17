@@ -213,6 +213,23 @@ gdoc_remedy() {   # <native|file|""> <shadowed|stale> [remote:path]
   esac
 }
 
+# How many suspends this boot has ATTEMPTED, successful or failed, or nothing
+# when the kernel does not say. A FAILED attempt is the one that matters here:
+# on dragonfly the box never slept, so no clock drift and no resume marks it,
+# but /sys/power/suspend_stats/fail counted all four. Comparing it across a
+# pass is the backstop for a sleep the watcher did not catch in time.
+# An empty answer compares equal to an empty answer, so a box that cannot say
+# behaves exactly as before: the failure is recorded as a failure.
+# Shared: the sync's interruption test reads it, and the freshness record
+# stores it so the first pass after a wake knows to test the mount again.
+suspend_attempts() {
+  _sad=${CHARON_SUSPEND_STATS:-/sys/power/suspend_stats}
+  _sas=$(cat "$_sad/success" 2>/dev/null) || return 0
+  _saf=$(cat "$_sad/fail" 2>/dev/null) || return 0
+  case "$_sas:$_saf" in *[!0-9:]*|:*|*:) return 0 ;; esac
+  printf '%s\n' "$((_sas + _saf))"
+}
+
 # --- WHAT IS ACTUALLY AT A MOUNTPOINT, asked without hanging on it ----------
 #
 # ANY QUESTION ASKED THROUGH A FUSE MOUNT CAN HANG FOREVER, and `timeout` does
