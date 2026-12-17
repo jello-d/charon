@@ -24,7 +24,15 @@ mkdir -p "$T/bin" "$T/testremote" "$XDG_CONFIG_HOME/charon"
 for s in unison mountpoint systemd-run; do
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/$s"; chmod +x "$T/bin/$s"
 done
-printf '#!/bin/sh\nexit 0\n' > "$T/bin/systemctl"
+# systemctl RECORDS, and the record is asserted below: a stub that is not
+# executable is skipped by PATH, so the REAL `systemctl --user` runs and
+# HOME=$T sandboxes nothing (this file's first version did exactly that, and
+# enabled a mount instance on the live box).
+cat > "$T/bin/systemctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T/systemctl.log"
+exit 0
+EOF
 printf '#!/bin/sh\necho "ii  unison  2.53"\n' > "$T/bin/dpkg"
 # Each stub RECORDS that it ran, so the order of hand-off is observable.
 cat > "$T/bin/systemd-notify" <<EOF
@@ -39,7 +47,12 @@ case "\$1" in
 esac
 exit 0
 EOF
-chmod +x "$T/bin/dpkg" "$T/bin/systemd-notify" "$T/bin/rclone"
+chmod +x "$T/bin/dpkg" "$T/bin/systemd-notify" "$T/bin/rclone" \
+  "$T/bin/systemctl"
+# PRE-FLIGHT, before anything can reach the live user manager.
+for _s in systemctl systemd-notify rclone dpkg unison mountpoint systemd-run; do
+  [ -x "$T/bin/$_s" ] || fail "harness: stub $_s is not executable"
+done
 mkdir -p "$XDG_CONFIG_HOME/charon/sources.d"
 printf 'PROVIDER=rclone\nREMOTE=testremote\nMOUNT=%s\n' "$T/testremote" \
   > "$XDG_CONFIG_HOME/charon/sources.d/default.conf"
@@ -60,6 +73,8 @@ _n=0
 # --- 1. the unit text ---
 PATH="$T/bin:$PATH" sh "$HERE/bin/charon" mount install > "$T/out" 2>&1 \
   || fail "mount install failed: $(cat "$T/out")"
+grep -q 'enable' "$T/systemctl.log" 2>/dev/null \
+  || fail "the systemctl stub was never called, so the real one may have been"
 _u=$XDG_CONFIG_HOME/systemd/user/charon-mount@.service
 [ -f "$_u" ] || fail "mount install wrote no unit at $_u"
 grep -qx 'Type=notify' "$_u" \
