@@ -73,6 +73,19 @@ names the remedy
 .RB ( "rclone dedupe" )
 and stops.
 .IP
+It also reports a path holding a native Google doc AND a real file, as a
+warning: the mount presents only the file, so edits made locally and edits
+made in the browser go to different copies and drift apart while every pass
+succeeds. Which copy to keep is a policy, set with
+.B GDOCS_CANONICAL
+(see
+.BR CONFIGURATION ),
+and the warning prints the matching command. Native Google docs on their own
+are counted on the audit line of
+.BR "charon check" ,
+not warned about: the mount omits them by design, so they never reach the
+cache.
+.IP
 It also asks whether a change made ON THE REMOTE reaches the mount at all. A
 mount can go on presenting an old listing for days while every pass reports
 success, so a node quietly stops seeing what the others write. The audit
@@ -217,6 +230,21 @@ warning and in the fault message, so
 is the first thing to run and
 .I ~/.unison/unison.log
 is named only when charon cannot attribute the failure to any path at all.
+.TP
+.BR GDOCS_CANONICAL= "native or file"
+which copy is the real one when a native Google doc meets a real file at the
+same path, or a real file in the cache where the remote holds only the doc.
+.B native
+keeps the Google doc: the remedy is to delete the real copy (on the remote
+with
+.BR "rclone deletefile --drive-skip-gdocs" ,
+or the stale cache copy).
+.B file
+keeps the real file: convert, delete or rename the Google doc in the Drive UI.
+Unset, every remedy names both. It only chooses what charon prescribes; charon
+deletes nothing on its own. An unrecognised value is a FAULT in
+.BR "charon check" ,
+and does not block an install.
 .TP
 .B CRUMB_AGE_MIN=1440
 how old, in minutes, an orphaned temp must be before the sweep will remove it.
@@ -523,7 +551,8 @@ stages a new one beside it and swaps it in, so the installed command does not
 depend on the source tree it was installed from still being there.
 .TP
 .I ~/.config/charon/charon.conf
-optional global settings (SWEEP, CRUMB_AGE_MIN).
+optional global settings (SWEEP, CRUMB_AGE_MIN, UNWEDGE_AFTER,
+GDOCS_CANONICAL).
 .TP
 .I ~/.config/charon/sources.d/*.conf
 the sources: what to cache, and how it comes to exist.

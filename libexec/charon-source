@@ -439,6 +439,7 @@ do_audit() {   # <source>
   _ad=$(grep -c '^DUPE=' "$_at" 2>/dev/null) || _ad=0
   _an=$(grep -c '^NOCONTENT=' "$_at" 2>/dev/null) || _an=0
   _as_k=$(grep -c '^SKIPPED=' "$_at" 2>/dev/null) || _as_k=0
+  _as_h=$(grep -c '^SHADOWED=' "$_at" 2>/dev/null) || _as_h=0
   # Replace the live record only once it is complete, so a failed listing leaves
   # yesterday's answer rather than an empty one that reads as "all clear".
   if [ "$_arc" = 0 ]; then
@@ -450,22 +451,28 @@ do_audit() {   # <source>
     return 2
   fi
   # EXPORT-ONLY OBJECTS ARE NOT A FINDING, and reporting them as one is what
-  # faulted this fleet for four days. They are Google-native docs: the mount
-  # omits them by design, so they manufacture no conflict and reach no cache.
-  # Said out loud anyway, because "this file will never appear in your cache" is
-  # something a user wants to know, and nothing else says it.
-  if [ "$_as_k" != 0 ]; then
-    log_warn "source '$1': $_as_k export-only object(s) on the remote (a"\
-             "Google-native doc has no stored size). The mount SKIPS these, so"\
-             "they never reach the cache and never conflict. Not a fault. To"\
-             "sync one, convert it back to a real file in the Drive UI:"
-    # $_af, never $_at: the staged file has already been renamed into place by
-    # this point, which is why the two seds below read $_af too.
-    # `sed -n 1,10p`, NOT `head -10`: on 2026-10-04 this record held 540 DUPE
-    # lines, more than one write's worth, and the sweep unit runs with SIGPIPE
-    # IGNORED, so a reader that exits early turns every later write into an
-    # EPIPE error in the journal. A reader that drains cannot.
-    sed -n 's/^SKIPPED=/    export-only: /p' "$_af" | sed -n 1,10p
+  # faulted this fleet for four days. They are Google-native docs the mount
+  # omits by design. Not even a WARN: on a fleet that keeps its documents
+  # native, hundreds of them every day is noise that teaches people to skip
+  # warnings. The count stays on check's OK line, and the record names them.
+  [ "$_as_k" = 0 ] \
+    || log_info "source '$1': $_as_k export-only object(s) the mount skips"
+  # A NATIVE DOC WITH A REAL FILE AT THE SAME PATH IS. Nothing fails: the mount
+  # presents the file, the doc is invisible, and the two drift apart. A WARN,
+  # not a fault, because only a human can say which copy is real (the
+  # GDOCS_CANONICAL policy picks the remedy). Paths from $_af: the staged file
+  # has already been renamed into place. `sed -n 1,10p`, never `head`: the
+  # sweep unit ignores SIGPIPE, so a reader that exits early turns every later
+  # write into an EPIPE error in the journal.
+  if [ "$_as_h" != 0 ]; then
+    log_warn "source '$1': $_as_h path(s) hold a native Google doc AND a real"\
+             "file. The mount shows only the file, so edits to the two drift"\
+             "apart. For each:"
+    sed -n 's/^SHADOWED=//p' "$_af" | sed -n 1,10p \
+    | while IFS= read -r _asp; do
+        log_warn "  $_asp: $(gdoc_remedy "${CHARON_GDOCS_CANONICAL:-}" \
+          shadowed "${_r}:$_asp")"
+      done
   fi
   if [ "$_ad" = 0 ] && [ "$_an" = 0 ]; then
     log_info "source '$1': remote clean, no duplicate names (across:"\
@@ -555,6 +562,7 @@ try:
     rows = json.load(sys.stdin)
 except Exception:
     sys.exit(2)
+shadowed = set()
 by = defaultdict(list)
 for f in rows:
     by[f.get("Path", "")].append(f)
@@ -596,7 +604,13 @@ for path, objs in sorted(by.items()):
         if omitted and mount_count is not None and mount_count[path] == 0:
             print("SKIPPED=%s" % full)
         elif omitted:
-            pass          # skipped, but the path syncs via its real sibling
+            # SHADOWED: the path syncs via a REAL sibling while the native doc
+            # beside it is invisible, so cache edits go to the file and browser
+            # edits to the doc, and the two drift apart with nothing failing.
+            # The shape an exporting seed manufactured 539 times. Once per path.
+            if full not in shadowed:
+                shadowed.add(full)
+                print("SHADOWED=%s" % full)
         else:
             # No stored size, and the MOUNT WILL USE THIS OBJECT. An
             # export-only object would have been omitted and a real one would

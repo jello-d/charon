@@ -119,6 +119,14 @@ done
   || fail "two classes share one remedy sentence; they prescribe different
   actions, so a shared sentence means one of them is wrong"
 
+# EXPORT_ONLY's fix depends on which copy the fleet treats as real, and it
+# must come from the same policy the audit and check use.
+_r=$(CHARON_GDOCS_CANONICAL=native; wedge_remedy EXPORT_ONLY docs 'p')
+printf '%s' "$_r" | grep -q 'drop the cache copy' \
+  || fail "GDOCS_CANONICAL=native did not reach the EXPORT_ONLY remedy: $_r"
+printf '%s' "$_r" | grep -q 'Drive UI' \
+  && fail "GDOCS_CANONICAL=native still offered converting back: $_r" || :
+
 # The two remedies a human most needs must carry the ACTUAL command, not a
 # gesture at one. These are the sentences that would have saved the hour.
 _r=$(wedge_remedy FORGOTTEN_ARCHIVE docs 'some file.txt')

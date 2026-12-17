@@ -134,6 +134,15 @@ sweep_mode() {
   esac
 }
 
+# Which copy wins when a native Google doc meets a real file (see common_lib's
+# gdoc_remedy): native, file, or empty for "name both". An unrecognised value
+# reads as empty, so the remedy stays neutral, and check reports it as a FAULT
+# (a config error no install can repair).
+gdocs_canonical() {
+  _gc=${CHARON_GDOCS_CANONICAL-$(config_get GDOCS_CANONICAL)}
+  case $_gc in native|file) printf '%s' "$_gc" ;; esac
+}
+
 # Is a sweep SCHEDULED at all? Asked in three places, so it is one function
 # rather than three comparisons against a list that has already grown once:
 # adding a cadence must not mean hunting for every `= off` in the file.
@@ -840,6 +849,19 @@ check_source_roots() {
     done
   done
   return $_csr
+}
+
+# GDOCS_CANONICAL only chooses a remedy's wording, so a bad value is a FAULT
+# in check and deliberately NOT part of check_config_sanity, which install
+# refuses on: a typo in a message preference must not block an install.
+check_gdocs_policy() {
+  _cgc=$(config_get GDOCS_CANONICAL)
+  case $_cgc in
+    ''|native|file) return 0 ;;
+  esac
+  fail_fault "charon.conf: GDOCS_CANONICAL='$_cgc' is not 'native' or"\
+    "'file'; remedies name both copies until it is fixed"
+  return 1
 }
 
 check_config_sanity() {
@@ -1759,9 +1781,8 @@ wedge_remedy() {   # <class> <profile> <path>
     EXPORT_ONLY)
       printf 'the remote object here is EXPORT-ONLY (a native Google doc) so'
       printf ' the mount cannot present it, while the cache still holds a real'
-      printf ' file: every pass collides with the invisible doc. Either drop'
-      printf ' the cache copy, or convert the file back to a real Office file'
-      printf ' in the Drive UI.' ;;
+      printf ' file: every pass collides with the invisible doc. Remedy: %s.' \
+        "$(gdoc_remedy "$(gdocs_canonical)" stale)" ;;
     DUPE_OBJECTS)
       printf 'the remote holds MORE THAN ONE object at this path, so the mount'
       printf ' presents whichever it likes and unison correctly reads that as'
@@ -3143,6 +3164,7 @@ do_audit() {   # [source]
     [ "$_aup" = rclone ] || continue
     _auany=y
     CHARON_AUDIT_SUBTREES="$(source_subtrees "$_aus")" \
+    CHARON_GDOCS_CANONICAL="$(gdocs_canonical)" \
       "$CHARON_LIBEXEC/charon-source" audit "$_aus" \
       || _aurc=$(worse_of "$_aurc" "$?")
     # ONLY A STALE MOUNT IS A FINDING. The audit exits non-zero when it finds
@@ -3223,6 +3245,7 @@ check_audit() {
     _cad=$(grep -c '^DUPE=' "$_caf" 2>/dev/null) || _cad=0
     _can=$(grep -c '^NOCONTENT=' "$_caf" 2>/dev/null) || _can=0
     _cak=$(grep -c '^SKIPPED=' "$_caf" 2>/dev/null) || _cak=0
+    _cah=$(grep -c '^SHADOWED=' "$_caf" 2>/dev/null) || _cah=0
     _cat=$(sed -n 's/^AUDITED=//p' "$_caf" | head -1)
     # A PRE-SCHEMA RECORD CANNOT BE JUDGED, because it was written before the
     # skip-gdocs measurement existed and so filed every Google doc under
@@ -3252,11 +3275,21 @@ check_audit() {
            "remote while the cache still holds a real"\
            "file. The mount cannot present them, so every pass tries to"\
            "CREATE them and collides with the invisible Google doc, forever"\
-           "('Destination updated during synchronization'). Either drop the"\
-           "cache copy, or convert the file back to a real Office file in the"\
-           "Drive UI:"
+           "('Destination updated during synchronization'). Remedy:"\
+           "$(gdoc_remedy "$(gdocs_canonical)" stale):"
       printf '%s\n' "$_calo" | head -5 | sed 's/^/           stale cache: /'
       _carc=1
+    fi
+    # A NATIVE DOC AND A REAL FILE AT ONE PATH: a WARN, never a verdict. The
+    # passes succeed, no apply can choose between the two copies, and only a
+    # human (or the GDOCS_CANONICAL policy) knows which one is real.
+    if [ "$_cah" != 0 ]; then
+      echo "  [WARN] source '$_cas': $_cah path(s) hold a native Google doc"\
+           "AND a real file; the mount shows only the file, so edits to the"\
+           "two drift apart. Remedy: $(gdoc_remedy "$(gdocs_canonical)" \
+           shadowed "<remote>:<path>")"
+      sed -n 's/^SHADOWED=//p' "$_caf" | sed -n 1,5p \
+        | sed 's/^/           both: /'
     fi
     if [ "$_cad" = 0 ] && [ "$_can" = 0 ]; then
       # Built as a variable, not spliced into the echo: a line continuation
@@ -3537,6 +3570,7 @@ do_check() {
   # or a duplicated target is wrong whether or not there is a scheduler, and it
   # is the kind of wrong that destroys data rather than merely not running.
   check_config_sanity || _rc=1
+  check_gdocs_policy || _rc=1
   check_source_roots || _rc=1
   if ! have_systemd; then
     fail_fault "systemctl not found: charon schedules through systemd"\

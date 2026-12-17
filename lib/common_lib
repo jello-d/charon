@@ -182,6 +182,37 @@ never_content_excludes() {
                 "--exclude" "$FRESH_GLOB"
 }
 
+# --- WHICH COPY IS REAL when a native Google doc meets a real file ---------
+#
+# A FLEET FACT, not charon's: one user treats the Google doc as canonical and
+# the Office export as litter, another the reverse. So charon.conf may say
+# GDOCS_CANONICAL=native|file, charon-sync resolves it ONCE and hands it to
+# whoever prints (charon-source's audit gets it as CHARON_GDOCS_CANONICAL),
+# and every remedy for the two shapes comes from here, so the audit, check
+# and the wedge classifier cannot prescribe opposite fixes. Unset names both.
+#   shadowed  a native doc AND a real file at one path: the mount shows the
+#             file, the doc is invisible, and edits to each diverge.
+#   stale     the remote holds only the native doc, the cache a real file.
+gdoc_remedy() {   # <native|file|""> <shadowed|stale> [remote:path]
+  case $2 in
+    shadowed)
+      _grn="keep the Google doc: delete the real copy with"
+      _grn="$_grn 'rclone deletefile --drive-skip-gdocs $3' (to Drive's"
+      _grn="$_grn trash; the next pass drops it from every cache)"
+      _grf="keep the real file: delete or rename the Google doc in the"
+      _grf="$_grf Drive UI (rclone cannot single it out at a shared path)" ;;
+    *)
+      _grn="drop the cache copy (the Google doc is the real one)"
+      _grf="convert the Google doc back to a real file in the Drive UI" ;;
+  esac
+  case $1 in
+    native) printf '%s' "$_grn" ;;
+    file)   printf '%s' "$_grf" ;;
+    *) printf 'either %s, or %s (GDOCS_CANONICAL in charon.conf picks one)' \
+         "$_grn" "$_grf" ;;
+  esac
+}
+
 # --- WHAT IS ACTUALLY AT A MOUNTPOINT, asked without hanging on it ----------
 #
 # ANY QUESTION ASKED THROUGH A FUSE MOUNT CAN HANG FOREVER, and `timeout` does

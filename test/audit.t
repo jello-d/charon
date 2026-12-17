@@ -136,11 +136,13 @@ printf '%s\n' "$out" | grep -qx 'NOCONTENT=Docs/a.txt' \
 _pair='[{"Path":"x.xlsx","Name":"x.xlsx","Size":28226,"ID":"real1"},
         {"Path":"x.xlsx","Name":"x.xlsx","Size":-1,"ID":"gdoc1"}]'
 _pairmount='[{"Path":"x.xlsx","Name":"x.xlsx","Size":28226,"ID":"real1"}]'
+# So it is never a DUPE or NOCONTENT. It IS reported, as SHADOWED (below):
+# deterministic, but the doc and the file drift apart.
 out=$(_parse_skip "$_pair" "$_pairmount" Docs)
-[ -z "$out" ] \
-  || fail "a gdoc beside a real file was reported as a finding. The mount sees
-ONE object there and presents the real one, so it is deterministic and nothing
-conflicts: $out"
+[ "$out" = "SHADOWED=Docs/x.xlsx" ] \
+  || fail "a gdoc beside a real file was reported as more than SHADOWED. The
+mount sees ONE object there and presents the real one, so it is deterministic
+and nothing conflicts: $out"
 
 # THE REAL 2026-10-04 HAZARD STILL IS ONE: the MOUNT itself sees two objects at
 # one path, so the content it presents flips between passes.
@@ -157,6 +159,56 @@ _mountneg='[{"Path":"x.xlsx","Name":"x.xlsx","Size":-1,"ID":"odd"}]'
 out=$(_parse_skip "$_mountneg" "$_mountneg" Docs)
 printf '%s\n' "$out" | grep -qx 'NOCONTENT=Docs/x.xlsx' \
   || fail "a sizeless object the mount WILL present was waved through: $out"
+#### THE SHADOWED PAIR: a native doc AND a real file at one path ####
+# The mount presents the real file and the doc is invisible, so edits to the
+# two drift apart with every pass succeeding. The old seed manufactured this
+# 539 times. IDs matter: the mount's view is matched per OBJECT.
+_shadow='[{"Path":"sheet.xlsx","Name":"sheet.xlsx","Size":-1,"ID":"g1"},
+        {"Path":"sheet.xlsx","Name":"sheet.xlsx","Size":10,"ID":"r1"}]'
+_sview='[{"Path":"sheet.xlsx","Name":"sheet.xlsx","Size":10,"ID":"r1"}]'
+out=$(_parse_skip "$_shadow" "$_sview" Docs)
+[ "$out" = "SHADOWED=Docs/sheet.xlsx" ] \
+  || fail "a native doc beside a real file was not reported as exactly one
+SHADOWED line (and nothing else): [$out]"
+_shadow2='[{"Path":"s.xlsx","Name":"s.xlsx","Size":-1,"ID":"g1"},
+         {"Path":"s.xlsx","Name":"s.xlsx","Size":-1,"ID":"g2"},
+         {"Path":"s.xlsx","Name":"s.xlsx","Size":10,"ID":"r1"}]'
+_sview2='[{"Path":"s.xlsx","Name":"s.xlsx","Size":10,"ID":"r1"}]'
+out=$(_parse_skip "$_shadow2" "$_sview2" Docs)
+[ "$out" = "SHADOWED=Docs/s.xlsx" ] \
+  || fail "two native docs beside one real file must name the path ONCE: [$out]"
+# a lone native doc is export-only, never shadowed
+out=$(_parse_skip "$_gdoc" '[]' Docs)
+printf '%s\n' "$out" | grep -q '^SHADOWED=' \
+  && fail "a lone native doc was called shadowed: $out" || :
+
+#### THE REMEDY FOLLOWS GDOCS_CANONICAL, in one place for every caller ####
+_r=$(gdoc_remedy native shadowed gd:Docs/x)
+printf '%s' "$_r" | grep -q "deletefile --drive-skip-gdocs gd:Docs/x" \
+  || fail "native/shadowed does not prescribe deleting the real copy: $_r"
+printf '%s' "$_r" | grep -q 'Drive UI' \
+  && fail "native/shadowed also offers the other remedy: $_r" || :
+_r=$(gdoc_remedy file shadowed gd:Docs/x)
+printf '%s' "$_r" | grep -q 'Drive UI' \
+  || fail "file/shadowed does not send the user to the Drive UI: $_r"
+printf '%s' "$_r" | grep -q 'deletefile' \
+  && fail "file/shadowed would delete the real file it keeps: $_r" || :
+_r=$(gdoc_remedy '' shadowed gd:Docs/x)
+{ printf '%s' "$_r" | grep -q 'deletefile' \
+  && printf '%s' "$_r" | grep -q 'Drive UI' \
+  && printf '%s' "$_r" | grep -q 'GDOCS_CANONICAL'; } \
+  || fail "with no policy the remedy must name BOTH and the setting: $_r"
+_r=$(gdoc_remedy native stale)
+printf '%s' "$_r" | grep -q 'drop the cache copy' \
+  || fail "native/stale does not say to drop the cache copy: $_r"
+printf '%s' "$_r" | grep -q 'Drive UI' \
+  && fail "native/stale also offers converting back: $_r" || :
+_r=$(gdoc_remedy file stale)
+printf '%s' "$_r" | grep -q 'Drive UI' \
+  || fail "file/stale does not say to convert back: $_r"
+printf '%s' "$_r" | grep -q 'drop the cache' \
+  && fail "file/stale would drop the copy it keeps: $_r" || :
+
 unset CHARON_LIB_ONLY
 
 #### THE RECORD + THE VERB, with a stubbed rclone ####
@@ -283,6 +335,29 @@ grep -q -- '--drive-skip-gdocs' "$T/log/rclone" \
 $(cat "$T/log/rclone")"
 printf '%s\n' "$out" | grep -q 'dedupe' \
   && fail "an export-only finding offered the dedupe remedy ($out)" || :
+printf '%s\n' "$out" | grep -q 'WARN.*export-only' \
+  && fail "export-only objects WARNed. Under a native-canonical policy that is
+    hundreds of warnings a day for the intended state ($out)" || :
+
+# --- THE SHADOWED PAIR, END TO END: recorded, and WARNed with the remedy the
+# --- policy picks. Not a non-zero audit: nothing is failing.
+printf '%s' "$_shadow" > "$T/pair.json"; printf '%s' "$_sview" > "$T/pview.json"
+out=$(AUDIT_JSON=$T/pair.json AUDIT_SKIP_JSON=$T/pview.json _c audit 2>&1)
+rc=$?
+[ "$rc" = 0 ] || fail "a shadowed pair made the audit exit $rc ($out)"
+grep -q '^SHADOWED=Docs/sheet.xlsx$' "$REC" \
+  || fail "the shadowed pair was not recorded: $(cat "$REC")"
+printf '%s\n' "$out" | grep -q 'WARN.*1 path(s) hold a native Google doc' \
+  || fail "the audit did not WARN that a shadowed pair exists ($out)"
+printf '%s\n' "$out" | grep -q 'WARN.*Docs/sheet.xlsx: either' \
+  || fail "the audit did not WARN the pair with both remedies ($out)"
+printf 'GDOCS_CANONICAL=native\n' > "$CFG/charon.conf"
+out=$(AUDIT_JSON=$T/pair.json AUDIT_SKIP_JSON=$T/pview.json _c audit 2>&1)
+_want='Docs/sheet.xlsx: keep the Google doc.*'
+_want="${_want}deletefile --drive-skip-gdocs gd:Docs/sheet.xlsx"
+printf '%s\n' "$out" | grep -q "$_want" \
+  || fail "GDOCS_CANONICAL=native did not reach the audit's remedy ($out)"
+rm -f "$CFG/charon.conf"
 
 # --- A FAILED LISTING MUST NOT REPLACE THE RECORD WITH A PARTIAL ONE ---
 # Otherwise a transient rclone failure would quietly turn "2 duplicates" into
@@ -405,6 +480,14 @@ printf '%s\n' "$out" | grep -q 'stale cache:.*Docs/sheet.xlsx' \
 printf '%s\n' "$out" | grep -qi 'Drive UI' \
   || fail "the fault names only one of the two remedies; only the user can
     choose between dropping the cache copy and converting the file back ($out)"
+# and with GDOCS_CANONICAL=native it prescribes exactly ONE of them
+printf 'GDOCS_CANONICAL=native\n' > "$CFG/charon.conf"
+out=$(_c check 2>&1)
+printf '%s\n' "$out" | grep -q 'Remedy: drop the cache copy' \
+  || fail "GDOCS_CANONICAL=native did not reach the stale-copy fault ($out)"
+printf '%s\n' "$out" | grep -qi 'Drive UI' \
+  && fail "GDOCS_CANONICAL=native still offered converting back ($out)" || :
+rm -f "$CFG/charon.conf"
 # AND THE OK LINE MUST NOT PRINT ALONGSIDE IT. "remote had no duplicate names"
 # is true and, printed next to a FAULT about the same source, reads as two
 # verdicts for one thing. Found by mutation.
@@ -421,6 +504,31 @@ _c check >/dev/null 2>&1; rc=$?
     Nothing is wedged: the file just never reaches the cache"
 _c check 2>&1 | grep -q 'EXPORT-ONLY' \
   && fail "the wedge fault fired with no stale cache copy present" || :
+
+# A SHADOWED PAIR IS A WARN, never a verdict: every pass succeeds and no
+# apply can choose between the copies. The policy picks the remedy.
+{ printf 'SCHEMA=2\nAUDITED=%s\nREMOTE=gd\n' "$(date +%s)"
+  printf 'SHADOWED=Docs/sheet.xlsx\n'; } > "$REC"
+_c check >/dev/null 2>&1; rc=$?
+[ "$rc" = 0 ] || fail "a shadowed pair gave check verdict $rc, wanted 0"
+out=$(_c check 2>&1)
+printf '%s\n' "$out" | grep -q "\[WARN\].*1 path(s) hold a native Google doc" \
+  || fail "check did not WARN the shadowed pair ($out)"
+printf '%s\n' "$out" | grep -q 'both: Docs/sheet.xlsx' \
+  || fail "check did not name the shadowed path ($out)"
+printf 'GDOCS_CANONICAL=file\n' > "$CFG/charon.conf"
+out=$(_c check 2>&1)
+printf '%s\n' "$out" | grep -q 'Remedy: keep the real file' \
+  || fail "GDOCS_CANONICAL=file did not reach check's remedy ($out)"
+# AN UNUSABLE POLICY IS A FAULT in check, and must NOT block an install.
+printf 'GDOCS_CANONICAL=nativ\n' > "$CFG/charon.conf"
+_c check >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ] || fail "GDOCS_CANONICAL=nativ gave check verdict $rc, wanted 2"
+_c check 2>&1 | grep -q "\[FAULT\].*GDOCS_CANONICAL='nativ'" \
+  || fail "the bad policy value was not named"
+AUDIT_JSON=$T/clean.json _c install >/dev/null 2>&1 \
+  || fail "a bad GDOCS_CANONICAL blocked an install; it only words a remedy"
+rm -f "$CFG/charon.conf"
 
 # A PRE-SCHEMA RECORD CANNOT BE JUDGED. It was written before the export-only
 # measurement existed, so it filed every Google doc under NOCONTENT; deriving a
