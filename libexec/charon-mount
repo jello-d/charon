@@ -285,6 +285,14 @@ do_mount() {
   case $(endpoint_state "$MOUNTPOINT") in
     live)
       log_info "mountpoint already mounted: $MOUNTPOINT"
+      # The unit is Type=notify, and a notify service that exits 0 WITHOUT
+      # saying READY fails with result=protocol (measured on systemd 259), so
+      # Restart=on-failure would retry this every 10s forever. Say it, then
+      # exit as before. `exec` keeps the sender the unit's MAIN process, which
+      # is all the default NotifyAccess=main accepts.
+      if [ -n "${NOTIFY_SOCKET:-}" ]; then
+        exec systemd-notify --ready
+      fi
       return 0 ;;
     dead)
       log_warn "$MOUNTPOINT is a dead mount (its daemon is gone); clearing it"\
@@ -633,7 +641,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# NOTIFY, so the unit is "started" only once the mount answers. rclone sends
+# READY=1 when it is serving, and ExecStart execs all the way down to it. As
+# Type=simple, started meant FORKED, so a sync ordered After= this unit could
+# run a second later against an empty mountpoint and fault: seen on manifold
+# after a reboot, reproduced 1 run in 6 by restarting this unit.
+Type=notify
 # %i IS the source, so NOTHING source-specific is baked here: charon resolves
 # the remote and the mountpoint from sources.d at run time and one template
 # serves every instance. CHARON_REMOTE below is the fallback the IMPLICIT

@@ -258,7 +258,9 @@ Any number of sources may be declared. Each rclone-backed source gets its own
 mount unit,
 .IR charon-mount@<source>.service ,
 and each profile is ordered after the mount of the source it draws on, so one
-machine can cache several remotes at once. A
+machine can cache several remotes at once. The mount unit counts as started
+only once rclone reports the mount ready, so a pass that starts together with
+its mount, as at login, waits for it rather than finding an empty mountpoint. A
 .B PROVIDER=none
 source gets no unit: something else owns that tree.
 .PP
