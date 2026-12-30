@@ -83,7 +83,7 @@ for _f in "$HERE"/bin/*_lib "$HERE"/libexec/*_lib "$HERE"/test/*_lib; do
   case "$(head -1 "$_f")" in
     '#!'*) fail "$(basename "$_f") is named *_lib (sourced) but has a SHEBANG,
       so it claims to be executable. Either drop the shebang or drop the
-      marker -- the name has to tell the truth about how it is loaded." ;;
+      marker: the name has to tell the truth about how it is loaded." ;;
   esac
   [ -x "$_f" ] && fail "$(basename "$_f") is named *_lib (sourced) but is
     EXECUTABLE. The marker is what makes the seam checkable; an exec bit on it
