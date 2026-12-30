@@ -374,9 +374,14 @@ import io, re, sys, tokenize
 
 ALLOW = re.compile(r'conventions:\s*allow\s*--')
 DASH  = re.compile(r'(?:(?<=\s)|^)(?<!-)--(?!-)(?=\s|$)')
-OUTCALL = re.compile(r'(^|[;&|(]|\bthen\b|\belse\b|\bdo\b)\s*'
-                     r'(printf|echo|_ok|_bad|_warn|_ignore|_fault|_status|'
+OUTCALL = re.compile(r'(^|[;&|()]|\bthen\b|\belse\b|\bdo\b)\s*'
+                     r'_?(printf|echo|_ok|_bad|_warn|_ignore|_fault|_status|'
                      r'fail|pass|die|note|say|warn|bad)\b')
+# TWO MORE COMMAND POSITIONS were invisible (2026-12-30, two prose dashes in
+# agent-tools' linex, one of them in a message that explains the dash rule's
+# own failure mode): a CASE ARM's `)` (`x) _die "..."`), and a name with a
+# leading underscore, since `\b` finds no boundary between `_` and a letter,
+# so `_die` and `_fail` never matched `die` and `fail`.
 # ANCHORED to a command POSITION rather than to any preceding whitespace.
 # `install`, `set`, `test`, `env`, `find`, `dd` and `mount` are ordinary
 # English, and with 40 characters of slack after any of them the loose form read
@@ -810,7 +815,13 @@ printf 'printf %s\n' "'a clause -- and more\\n'"    > "$SELF/dd-sq.sh"
 # because that is the half that was invisible.
 printf '_warn "opens here and keeps going\n  a clause -- and its rest"\n' \
   > "$SELF/dd-ml.sh"
-for _f in dd-pyc dd.css dd-tick.sh dd-mid.sh dd-sq.sh dd-ml.sh; do
+# The two command positions OUTCALL missed: an underscored name, and a case
+# arm, each opening a message that wraps.
+printf '_die "opens here\n  a clause -- and its rest"\n' > "$SELF/dd-und.sh"
+printf '  x) die "opens here\n  a clause -- and its rest" ;;\n' \
+  > "$SELF/dd-case.sh"
+for _f in dd-pyc dd.css dd-tick.sh dd-mid.sh dd-sq.sh dd-ml.sh dd-und.sh \
+          dd-case.sh; do
   printf '%s\n' "$SELF/$_f" > "$SELF/ddlist.$_f"
 done
 prove 7-dd-shebang y "$(d_dashdash "$SELF/ddlist.dd-pyc")"
@@ -819,6 +830,8 @@ prove 7-dd-tick    y "$(d_dashdash "$SELF/ddlist.dd-tick.sh")"
 prove 7-dd-midword y "$(d_dashdash "$SELF/ddlist.dd-mid.sh")"
 prove 7-dd-squote  y "$(d_dashdash "$SELF/ddlist.dd-sq.sh")"
 prove 7-dd-multiline y "$(d_dashdash "$SELF/ddlist.dd-ml.sh")"
+prove 7-dd-underscore y "$(d_dashdash "$SELF/ddlist.dd-und.sh")"
+prove 7-dd-casearm y "$(d_dashdash "$SELF/ddlist.dd-case.sh")"
 
 printf '#!/bin/sh\nif then fi\n' > "$SELF/bad.sh"
 printf '#!/bin/sh\nexit 0\n'     > "$SELF/good.sh"
