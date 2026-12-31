@@ -46,7 +46,12 @@ mkdir -p "$L" "$R" "$UD"
 dd if=/dev/zero of="$L/big.bin" bs=1M count=300 status=none 2>/dev/null \
   || fail "could not create the test payload"
 
-_uni() { UNISON=$UD unison "$L" "$R" -batch -times "$@"; }
+# `${_bg:+exec}`: BACKGROUNDED, a function runs in a subshell, and in dash $!
+# names that subshell, not unison (measured: comm `dash`, unison its child).
+# `kill -9 $!` then left unison copying, so the "interrupted" transfer below
+# ran to completion behind the assertions. With _bg set the subshell BECOMES
+# unison; a foreground call is unchanged.
+_uni() { UNISON=$UD ${_bg:+exec} unison "$L" "$R" -batch -times "$@"; }
 
 # The crumbs in a directory, via pathname expansion rather than `ls | grep`.
 # FORK-FREE ON PURPOSE: _strand below has to win a race against a local copy
@@ -62,7 +67,7 @@ _crumbs_in() {   # <dir>
 # Strand a temp: kill unison the instant one materialises on the destination.
 _strand() {
   rm -rf "$R" "$UD"; mkdir -p "$R" "$UD"
-  _uni >/dev/null 2>&1 &
+  ( _bg=1; _uni ) >/dev/null 2>&1 &
   _sp=$!
   while :; do
     set -- "$R"/.unison.*.unison.tmp
