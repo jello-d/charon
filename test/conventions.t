@@ -630,6 +630,9 @@ import re, sys
 #   redirect-order  `cmd <"$f" 2>/dev/null`: redirections apply left to
 #                   right, so the failing OPEN happens while stderr is still
 #                   the terminal, and the error it meant to hide is printed.
+#   bg-function     `fn args &` then `$!`: in dash the pid is the SUBSHELL
+#                   running fn, so `kill $!` leaves fn's command running
+#                   (bash execs a last command; dash, measured, does not).
 # Quoting and heredocs are LEXED, not guessed, so a message or an embedded
 # python body naming either shape is not a finding. Double-quoted text stays
 # visible, because `"$(grep -c ...)"` is code.
@@ -760,6 +763,34 @@ def bodies(txt, start, pending, blank, out):
     return start
 
 
+FDEF = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\(\)[ \t]*\{',
+                  re.M)
+COMPOUND = re.compile(r'^(while|until|for|if|case|select|exec|wait)\b|'
+                      r'(\bdone|\bfi|\besac|[})])$')
+BG = re.compile(r'^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*'
+                r'([A-Za-z_][A-Za-z0-9_-]*)\b[^&|;\n]*(?<![&|])&[ \t]*$')
+
+
+def wrappers(code):
+    """The functions whose LAST command is a simple command: backgrounded,
+    each leaves that command as a child of the subshell $! names. A body
+    ending in a loop or a test IS the worker, and exec already replaces."""
+    out = set()
+    for m in FDEF.finditer(code):
+        depth, j = 1, m.end()
+        while j < len(code) and depth:
+            depth += {'{': 1, '}': -1}.get(code[j], 0)
+            j += 1
+        body = code[m.end():j - 1]
+        last = re.split(r'[;\n]', body.strip().rstrip(';').strip())
+        last = [x.strip() for x in last if x.strip()]
+        if last and not COMPOUND.search(last[-1]) \
+                and not last[-1].startswith(('[', 'test ', 'return', 'true',
+                                             ':', 'echo', 'printf')):
+            out.add(m.group(1))
+    return out
+
+
 def findings(path):
     txt = open(path, encoding='utf-8', errors='replace').read()
     code = mask(txt)
@@ -773,6 +804,12 @@ def findings(path):
         args = re.split(GAP, m.group(1).strip(' \t\\\n'))
         if any(COUNTOPT.match(a) for a in args):
             hit(m.start(), 'count-echo0')
+    fns = wrappers(code) if '$!' in code else set()
+    cl = code.split('\n')
+    for k, l in enumerate(cl):
+        m = BG.match(re.sub(r'[0-9]*[<>]&[0-9]*-?', ' ', l))
+        if m and m.group(1) in fns and '$!' in '\n'.join(cl[k:k + 4]):
+            hit(sum(len(x) + 1 for x in cl[:k]), 'bg-function')
     for m in REDIR.finditer(code):
         if txt[m.start(1):m.end(1)].strip('"\'') != '/dev/null':
             hit(m.start(), 'redirect-order')
@@ -1028,6 +1065,9 @@ EOF
 sh <<'EOF'
 n=$(pgrep -c -x X || echo 0)
 EOF
+_uni() { UNISON=$UD unison "$L" "$R" "$@"; }
+_uni >/dev/null 2>&1 &
+_sp=$!
 FIXTURE
 cat > "$SELF/trap.good.sh" <<'FIXTURE'   # conventions: allow trap
 #!/bin/sh
@@ -1047,15 +1087,26 @@ PY
 cat > "$T/f" <<'EOF'   # conventions: allow trap
 n=$(grep -c x f || echo 0)
 EOF
+f() { X=1 ${_bg:+exec} sleep 9; }
+( _bg=1; f ) >/dev/null 2>&1 &
+p=$!
+poll() {
+  while kill -0 "$1"; do sleep 1; done
+}
+poll "$p" >"$fifo" 2>/dev/null 9>&- &
+q=$!
+g() { sleep 9; }
+g &
+wait
 FIXTURE
 printf '%s\n' "$SELF/trap.bad.sh" > "$SELF/traplist.bad"
 printf '%s\n' "$SELF/trap.good.sh" > "$SELF/traplist.good"
-# COUNTED, not just non-empty: each of the ten planted lines is its own shape
-# (option cluster, long option, double quotes, a quoted target, a heredoc body
-# a shell reads, escaped or not), and one that stopped matching would hide
-# behind the other nine.
+# COUNTED, not just non-empty: each of the eleven planted lines is its own
+# shape (option cluster, long option, double quotes, a quoted target, a heredoc
+# body a shell reads, escaped or not, a backgrounded wrapper), and one that
+# stopped matching would hide behind the other ten.
 t=$(d_shtrap "$SELF/traplist.bad" | grep -c . || :)
-[ "$t" = 10 ] || t=
+[ "$t" = 11 ] || t=
 prove 11-shtrap y "$t"
 prove 11-shtrap n "$(d_shtrap "$SELF/traplist.good")"
 
@@ -1306,14 +1357,17 @@ while IFS= read -r f; do
 done < "$FILES"
 
 # --- 11. NO QUIET SHELL TRAPS ------------------------------------------------
-# Two shapes that LOOK like error handling and do the opposite, each measured
-# in dash and found live across ~/src (2026-12-31, 17 and 84 sites):
+# Three shapes that LOOK like error handling and do the opposite, each measured
+# in dash and found live across ~/src (2026-12-31: 17, 84 and 5 sites):
 #   grep -c PAT F || echo 0   grep prints 0 AND exits 1 on no match, so the
 #                             fallback fires too and the value is "0\n0".
 #                             Use `|| :`, or `n=${n:-0}` for a missing file.
 #   cmd <"$f" 2>/dev/null     redirections apply LEFT TO RIGHT, so the open
 #                             fails while stderr is still the terminal and
 #                             prints the error it meant to hide. Swap them.
+#   fn args & ... kill $!     in dash $! is the SUBSHELL running fn, so the
+#                             kill leaves fn's last command running. End fn
+#                             `${_bg:+exec} cmd`, call `( _bg=1; fn ) &`.
 # `</dev/null` always opens and is not a finding. A `sh -c "..."` string is
 # quoted text, not code. A heredoc body IS code unless its opening line feeds
 # another language; a fixture planting the traps on purpose marks its opening
