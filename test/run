@@ -39,6 +39,13 @@
 #   timing          as if -t were always given
 #   retrace off     no `sh -x` re-run (a test with side effects outside $T)
 #   nojail REASON   run without a jail, saying why (else a missing jail FAILS)
+#   note TEXT       printed every run, before the summary (what this suite
+#                   does NOT cover); repeatable, one line each
+#
+# TEST_RUNNING_FILE=PATH, when set, holds the name of the test running (the
+# latest started, in lanes) and is emptied when the run ends: a caller that
+# bounds the run reads it after a hang. The jail clears the environment, so
+# a jailed run needs `keep TEST_RUNNING_FILE` and a path both sides see.
 set -u
 _me=test/run
 _dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -49,7 +56,7 @@ _die() { printf '%s: %s\n' "$_me" "$*" >&2; exit 2; }
 # A FUNCTION, because `set --` splits each line and a function's positional
 # parameters are its own: at top level it would eat the arguments that the
 # jail re-exec below forwards.
-_name=${_root##*/} _jobs=1 _time='' _retrace=1 _nojail=
+_name=${_root##*/} _jobs=1 _time='' _retrace=1 _nojail='' _notes=''
 _conf() {
   [ -f "$_dir/run.conf" ] || return 0
   _ln=0
@@ -70,6 +77,9 @@ _conf() {
       _retrace= ;;
     nojail) [ $# -ge 2 ] || _die "run.conf:$_ln: nojail wants a REASON"
       shift; _nojail=$* ;;
+    note) [ $# -ge 2 ] || _die "run.conf:$_ln: note wants TEXT"
+      shift; _notes="${_notes}note: $*
+" ;;
     *) _die "run.conf:$_ln: unknown directive: $1" ;;
     esac
   done < "$_dir/run.conf"
@@ -100,6 +110,9 @@ _now() {
   echo "$_s"
 }
 _one() {   # <name>
+  # THE BREADCRUMB: a caller bounding the run (a VM tier under `timeout`)
+  # reads which test it was in. Lanes: the most recently started.
+  [ -z "${TEST_RUNNING_FILE:-}" ] || printf '%s\n' "$1" >"$TEST_RUNNING_FILE"
   _a=$(_now)
   sh "$_dir/$1.t" >"$_od/$1.out" 2>&1 </dev/null && _r=0 || _r=$?
   printf '%s %s\n' "$_r" $(( ($(_now) - _a) / 1000000 )) >"$_od/$1.rc"
@@ -156,7 +169,47 @@ case $_od in
 esac
 _ODQ="'$_od'"
 # shellcheck disable=SC2064  # EXPANDING NOW IS THE POINT: see above.
-trap "rm -rf $_ODQ" EXIT INT TERM HUP
+trap "rm -rf $_ODQ" EXIT
+
+# --- a signal ENDS the run, and says what it ended ------------------------
+# The cleanup was once armed on INT TERM HUP as well, where it removed the
+# scratch dir and RETURNED: the run then classified a deleted directory, so
+# under `timeout` every finished test read as lost and the hung one was
+# never named (vigilance, 2026-12-31). Now a signal prints what finished,
+# names what was running with its output so far, and exits 128+signo; EXIT
+# alone cleans up. A test is RUNNING when its output file exists and its rc
+# file does not, which holds for a serial run and for lanes alike.
+_streamed=''
+# shellcheck disable=SC2329  # invoked by the traps below
+_sig() {   # <SIG> <exit code>
+  trap '' INT TERM HUP
+  _sn=$1 _sc=$2 _fin=0 _run='' _wait=''
+  # The finished first, then each running test under its own header, so no
+  # finished output can read as a running test's.
+  for _n in $_names; do
+    if [ -f "$_od/$_n.rc" ]; then
+      _fin=$((_fin + 1))
+      [ -n "$_streamed" ] || cat "$_od/$_n.out" 2>/dev/null
+    elif [ -f "$_od/$_n.out" ]; then
+      _run="$_run $_n"
+    else
+      _wait="$_wait $_n"
+    fi
+  done
+  for _n in $_run; do
+    printf '\n--- %s was RUNNING; its output so far:\n' "$_n"
+    cat "$_od/$_n.out" 2>/dev/null
+  done
+  # shellcheck disable=SC2086  # the split IS the count
+  set -- $_names
+  printf 'INTERRUPTED %s by SIG%s while running:%s (%d of %d finished;' \
+    "$_name" "$_sn" "${_run:- nothing}" "$_fin" "$#"
+  printf ' not started:%s)\n' "${_wait:- none}"
+  exit "$_sc"
+}
+trap '_sig INT 130' INT
+trap '_sig TERM 143' TERM
+trap '_sig HUP 129' HUP
 
 # --- run them -------------------------------------------------------------
 # `xargs -P` is not POSIX: proven by USING it, and a box without it runs
@@ -171,16 +224,25 @@ if [ "$_jobs" -gt 1 ]; then
   printf '%s\n' $_names \
     | xargs -P "$_jobs" -I{} sh "$_dir/run" --one "$_od" {}
 else
-  for _n in $_names; do _one "$_n"; done
+  # SERIAL OUTPUT STREAMS, each test's as it finishes, so a run watched at a
+  # desk shows where it is; lanes print at the end, in the same order.
+  _streamed=1
+  for _n in $_names; do
+    _one "$_n"
+    cat "$_od/$_n.out" 2>/dev/null
+    [ -z "$_time" ] || { read -r _r _ms 2>/dev/null < "$_od/$_n.rc"
+      printf '  (%s: %d.%03ds)\n' "$_n" $((_ms / 1000)) $((_ms % 1000)); }
+  done
 fi
+[ -z "${TEST_RUNNING_FILE:-}" ] || : >"$TEST_RUNNING_FILE"
 
 # --- classify, in order ---------------------------------------------------
 _ok=0 _skip=0 _bad='' _quiet='' _slow=
 for _n in $_names; do
-  cat "$_od/$_n.out" 2>/dev/null
+  [ -n "$_streamed" ] || cat "$_od/$_n.out" 2>/dev/null
   read -r _r _ms 2>/dev/null < "$_od/$_n.rc" || { _r=lost; _ms=0; }
-  [ -z "$_time" ] || printf '  (%s: %d.%03ds)\n' "$_n" \
-    $((_ms / 1000)) $((_ms % 1000))
+  [ -n "$_streamed" ] || [ -z "$_time" ] || printf '  (%s: %d.%03ds)\n' \
+    "$_n" $((_ms / 1000)) $((_ms % 1000))
   _slow="$_slow$_ms $_n
 "
   _v=$(grep -E '^(ok|skip|SKIP|FAIL)([ :]|$)' "$_od/$_n.out" | tail -1)
@@ -224,6 +286,7 @@ if [ -n "$_time" ]; then
 fi
 
 # --- the verdict, LAST, where `| tail -1` sees it -------------------------
+printf '%s' "$_notes"
 # shellcheck disable=SC2086  # the split IS the count
 set -- $_names
 if [ -z "$_bad" ]; then

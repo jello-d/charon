@@ -7,4 +7,4 @@ test/jail  agent-tools  lib/test/jail
   sha256 90897df1a936e4aa82c7e3959e16a340613c1c2a902672a473ea096cedbfc13a
   mode exec
 test/run  agent-tools  lib/test/run
-  sha256 1768ec94247b3050cd49501c9d240db7ff3c62f381e0e777657c204146fea3fa
+  sha256 e2105c55ef8f50053f70d61b3be80e50a8184cc19bb5afa2f1c949a6397e34b7
