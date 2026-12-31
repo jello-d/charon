@@ -1,0 +1,5 @@
+test/conventions.t  shared-notes  _conventions.t
+  sha256 549a8530d92f5c974e6e2e4a6ad39ad08c5f3ca7fc4f18f859aa27eecf43faf1
+.githooks/pre-commit  shared-notes  _pre-commit
+  sha256 9b761959a0b176c949590857c237ba722d6045e3d21616abe39ffda9fb1dbbaf
+  mode exec
