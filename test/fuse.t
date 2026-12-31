@@ -318,7 +318,7 @@ supervise_sleep "$T/mark" s2 timeout 60 stat "$T/m-stuck2/unison-standin" \
   >"$T/sup.out" 2>&1
 _el=$(( $(_now) - _t0 )); rm -f "$T/sleeping"
 for _p in $(pgrep -x stat 2>/dev/null); do
-  case "$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)" in
+  case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")" in
     *"/m-stuck2/unison-standin"*)
       fail "the supervisor returned with the stuck process still alive
   (pid $_p, state $(_state "$_p")): that releases the lock too early.

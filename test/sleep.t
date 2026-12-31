@@ -80,7 +80,7 @@ _now() { date +%s; }
 # hit here while debugging this very file). A real survivor is a process whose
 # whole argv is `sleep N`.
 _pids() { pgrep -x sleep 2>/dev/null | while read -r _p; do
-  [ "$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)" = "sleep $1 " ] \
+  [ "$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")" = "sleep $1 " ] \
     && echo "$_p"; done; }
 _alive() { [ -n "$(_pids "$1")" ]; }
 _reap() { for _p in $(_pids "$1"); do kill -KILL "$_p" 2>/dev/null; done; }
