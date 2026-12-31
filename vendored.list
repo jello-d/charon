@@ -3,3 +3,6 @@ test/conventions.t  shared-notes  _conventions.t
 .githooks/pre-commit  shared-notes  _pre-commit
   sha256 9b761959a0b176c949590857c237ba722d6045e3d21616abe39ffda9fb1dbbaf
   mode exec
+test/jail  agent-tools  lib/test/jail
+  sha256 90897df1a936e4aa82c7e3959e16a340613c1c2a902672a473ea096cedbfc13a
+  mode exec

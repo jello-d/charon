@@ -1,0 +1,210 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# jail - run a command where it cannot touch the host.
+# CANONICAL COPY: agent-tools lib/test/jail; vendored as test/jail by
+# `vendor add --exec`, kept by `vendor sync`. Edit the canonical, never a
+# copy: what differs per repo is DATA, in test/jail.conf.
+#
+#   test/jail <command> [args...]     run it jailed
+#   test/jail --print                 the bwrap argv it would run, one per line
+#
+# THE FLEET RULE (house notes, 2026-12-30): harnesses run in a jail or a VM,
+# never loose on the developer's box. Tests and probes had read or written
+# the live box in about ten repos (a real ~/.config, a live tmux server, a
+# compositor socket, ~/.local), and an agent's own environment leaked into
+# them (MUX_*, VALET_KEY_*, WAYFIRE_SOCKET hid a real change). The walls:
+#
+#   pid namespace    no host process is visible, so none can be found by
+#                    name, signalled or waited on
+#   no network       no D-Bus, no notifications, no systemd
+#   /run tmpfs       no Wayland, X or bus socket, no live runtime dir
+#   $HOME tmpfs      no ~/.local, config or state
+#   / read-only      a write that escapes the scratch dirs fails, loudly
+#   env CLEARED      only PATH HOME USER LOGNAME LANG LC_* TERM TZ SHELL
+#                    pass, plus what test/jail.conf keeps by name
+#
+# The repo (the nearest directory above this file holding .git) is bound
+# back in read-only; /tmp and /var/tmp are private and writable.
+#
+# test/jail.conf, one directive per line, `#` comments, paths without spaces
+# (`~` is $HOME):
+#   mask DIR       a tmpfs over DIR where it exists (an INSTALLED copy of the
+#                  package is a host fact a test must not read by accident)
+#   ro PATH        bind PATH read-only (it must exist: a missing payload is
+#                  an error, never a quieter test)
+#   ro-try PATH    the same, skipped where PATH does not exist
+#   dev NODE       bind ONE character device under /dev (a GPU render node,
+#                  /dev/dri/renderD128); /dev is otherwise minimal.
+#                  /dev/dri/card* is refused: that is display CONTROL
+#   dev-try NODE   the same, skipped where NODE does not exist
+#   ro-env NAME    the paths a run names in $NAME (":"-separated, absolute,
+#                  each must exist), bound read-only; implies keep NAME.
+#                  For a prefix built per run (mktemp under /tmp, which is
+#                  private inside) or a freshly built plugin path. Unset or
+#                  empty binds nothing; `/`, $HOME or a parent of it is
+#                  refused, since binding it undoes the empty HOME
+#   keep NAME      pass environment variable NAME through, when set (an
+#                  EMPTY value arrives unset)
+# Anything else is an error.
+#
+# TEST_JAILED records that the decision is MADE (1 jailed, host, vm), so
+# every entry point can call this without nesting. TEST_SUBSTRATE=vm passes
+# through: the guest is the sandbox. THE ONE WAY OUT is
+# TEST_HOST_REASON=<why>, said on every run. With no bwrap, or one the
+# kernel refuses, this FAILS rather than run loose.
+set -eu
+_U="usage: test/jail <command> [args...] | test/jail --print"
+[ "$#" -gt 0 ] || { echo "$_U" >&2; exit 2; }
+_no() {
+  echo "jail: $1; refusing to run tests on the host. Install bubblewrap," \
+    "or set TEST_HOST_REASON=<why> to trace a live bug here" >&2
+  exit 1
+}
+_bad() { echo "jail: $*" >&2; exit 2; }
+
+_root() {   # -> the repo: the nearest directory above this file with .git
+  _d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+  _r=$_d
+  while [ "$_r" != / ]; do
+    [ ! -e "$_r/.git" ] || { echo "$_r"; return 0; }
+    _r=$(dirname -- "$_r")
+  done
+  # No .git (a copied tree, a tarball): where this file sits says it, as a
+  # consumer's test/jail or as the canonical lib/test/jail.
+  case $_d in */lib/test) dirname -- "$(dirname -- "$_d")" ;;
+              *) dirname -- "$_d" ;; esac
+}
+
+# _conf <file>: the directives as bwrap words in _ARGS; kept names in _KEEP.
+_conf() {
+  _n=0 _cf=$1
+  [ -f "$_cf" ] || return 0
+  while IFS= read -r _l || [ -n "$_l" ]; do
+    _n=$((_n + 1))
+    _l=${_l%%#*}
+    # Split into words ON PURPOSE (globbing off): a directive and its arg.
+    set -f
+    # shellcheck disable=SC2086
+    set -- $_l
+    set +f
+    [ "$#" -gt 0 ] || continue
+    [ "$#" = 2 ] || _bad "$_CONF:$_n: want 'DIRECTIVE ARG', not '$*'"
+    _a=$2
+    case $_a in \~|\~/*) _a=$HOME${_a#\~} ;; esac
+    case $1 in
+      mask)   [ ! -d "$_a" ] || _ARGS="$_ARGS --tmpfs $_a" ;;
+      ro)     [ -e "$_a" ] || _bad "$_CONF:$_n: ro $_a does not exist"
+              _ARGS="$_ARGS --ro-bind $_a $_a" ;;
+      ro-try) _ARGS="$_ARGS --ro-bind-try $_a $_a" ;;
+      dev|dev-try) _dev "$1" "$_a" ;;
+      ro-env) _name "$_a"; _KEEP="$_KEEP $_a"; _roenv "$_a" ;;
+      keep)   _name "$_a"; _KEEP="$_KEEP $_a" ;;
+      *)      _bad "$_CONF:$_n: unknown directive '$1'" ;;
+    esac
+  done < "$_cf"
+}
+
+_name() {   # <word>: a variable name, else an error naming the line
+  case $1 in [A-Za-z_]*) ;; *) _bad "$_CONF:$_n: '$1' is not a variable" \
+    "name" ;; esac
+  case $1 in *[!A-Za-z0-9_]*) _bad "$_CONF:$_n: '$1' is not a variable" \
+    "name" ;; esac
+}
+
+_roenv() {   # <name>: bind each path listed in $name, read-only
+  _nm=$1 _list=
+  eval "_list=\${$_nm:-}"
+  _IFS=$IFS; IFS=:
+  # Split on ":" ON PURPOSE (globbing off): the list's paths.
+  set -f
+  # shellcheck disable=SC2086
+  set -- $_list
+  set +f
+  IFS=$_IFS
+  for _p in "$@"; do
+    [ -n "$_p" ] || continue
+    _w="$_CONF:$_n: \$$_nm holds '$_p'"
+    case $_p in /*) ;; *) _bad "$_w, not an absolute path" ;; esac
+    case /$_p/ in *[[:space:]]*|*/../*|*/./*) _bad "$_w: a space, . or .." ;;
+    esac
+    _q=$(printf '%s' "$_p" | sed 's:/*$::')
+    [ -n "$_q" ] || _bad "$_w, which is /"
+    case $HOME/ in "$_q"/*) _bad "$_w, which is \$HOME or a parent of it" ;;
+    esac
+    [ -e "$_p" ] || _bad "$_w, which does not exist"
+    _ARGS="$_ARGS --ro-bind $_p $_p"
+  done
+}
+
+_dev() {   # <dev|dev-try> <node>: one device node, never a card
+  case $2 in
+    /dev/dri/card*) _bad "$_CONF:$_n: $2 is a display CONTROL node; bind" \
+                      "a render node (/dev/dri/renderD*)" ;;
+    /dev/*/..*|/dev/../*|*/../*) _bad "$_CONF:$_n: '$2' leaves /dev" ;;
+    /dev/?*) ;;
+    *) _bad "$_CONF:$_n: '$2' is not under /dev" ;;
+  esac
+  if [ ! -e "$2" ]; then
+    [ "$1" = dev-try ] || _bad "$_CONF:$_n: dev $2 does not exist"
+    return 0
+  fi
+  [ -c "$2" ] || _bad "$_CONF:$_n: $2 is not a character device"
+  _ARGS="$_ARGS --dev-bind $2 $2"
+}
+
+# _env: --setenv words for every name that passes, from the live env.
+_env() {
+  _e=
+  for _v in PATH HOME USER LOGNAME LANG TERM TZ SHELL $_KEEP \
+            $(env | sed -n 's/^\(LC_[A-Z_]*\)=.*/\1/p'); do
+    _set='' _val=''
+    eval "_set=\${$_v+y}"
+    [ -n "$_set" ] || continue
+    eval "_val=\$$_v"
+    # Words only: an EMPTY value passes as UNSET (a word list cannot carry
+    # it), and a value with a space is refused rather than split.
+    [ -n "$_val" ] || continue
+    case $_val in *[[:space:]]*)
+      _bad "\$$_v holds a space; the jail passes words only" ;;
+    esac
+    _e="$_e --setenv $_v $_val"
+  done
+  echo "$_e"
+}
+
+_PRINT=
+[ "$1" != --print ] || { _PRINT=1; shift; }
+if [ -z "$_PRINT" ]; then
+  [ -z "${TEST_JAILED:-}" ] || exec "$@"
+  if [ "${TEST_SUBSTRATE:-}" = vm ]; then
+    TEST_JAILED=vm; export TEST_JAILED; exec "$@"
+  fi
+  if [ -n "${TEST_HOST_REASON:-}" ]; then
+    echo "jail: TEST_HOST_REASON ($TEST_HOST_REASON): running ON THE HOST," \
+      "unsandboxed; this run can disturb the live session" >&2
+    TEST_JAILED=host; export TEST_JAILED; exec "$@"
+  fi
+  command -v bwrap >/dev/null 2>&1 || _no "bwrap not found"
+fi
+_repo=$(_root)
+_CONF=$_repo/test/jail.conf _ARGS='' _KEEP=''
+_conf "$_CONF"
+_uid=$(id -u)
+_cwd=$(pwd -P)
+case "$_cwd" in "$_repo"|"$_repo"/*) ;; *) _cwd=$_repo ;; esac
+for _p in "$_repo" "$HOME" "$_cwd"; do
+  case $_p in *[[:space:]]*) _bad "a path with a space: '$_p'" ;; esac
+done
+_W="--unshare-all --die-with-parent --new-session --ro-bind / / --dev /dev
+  --proc /proc --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run
+  --dir /run/user/$_uid --tmpfs $HOME --ro-bind $_repo $_repo $_ARGS
+  --clearenv $(_env) --setenv TEST_JAILED 1
+  --setenv XDG_RUNTIME_DIR /run/user/$_uid --chdir $_cwd"
+if [ -n "$_PRINT" ]; then
+  for _w in bwrap $_W; do printf '%s\n' "$_w"; done
+  exit 0
+fi
+# shellcheck disable=SC2086   # $_W is words without spaces, checked above
+( bwrap $_W true ) 2>/dev/null || _no "bwrap could not build the sandbox"
+# shellcheck disable=SC2086
+exec bwrap $_W "$@"
