@@ -620,6 +620,173 @@ d_shparse() {   # <file> -> non-empty when it does NOT parse as POSIX sh
 d_bashparse() {   # <file> -> non-empty when it does NOT parse as bash
   bash -n "$1" >/dev/null 2>&1 || echo failed
 }
+d_shtrap() {   # <file-list>... -> one line per quiet shell trap
+  python3 - "$@" <<'PY'
+import re, sys
+
+# Two QUIET shell traps, each measured in dash before it became a rule:
+#   count-echo0     `grep -c PAT F || echo 0` prints "0" AND exits 1 on no
+#                   match, so `|| echo 0` fires too and the value is "0\n0".
+#   redirect-order  `cmd <"$f" 2>/dev/null`: redirections apply left to
+#                   right, so the failing OPEN happens while stderr is still
+#                   the terminal, and the error it meant to hide is printed.
+# Quoting and heredocs are LEXED, not guessed, so a message or an embedded
+# python body naming either shape is not a finding. Double-quoted text stays
+# visible, because `"$(grep -c ...)"` is code.
+HEREDOC = re.compile(r'<<-?[ \t]*(\\?)(["\']?)([A-Za-z_][A-Za-z0-9_]*)\2')
+# A heredoc BODY IS CODE when a shell reads it (`sh <<`, `ssh host <<`, a
+# guest script written out by `cat >`), and tackup's guest checks hid five
+# live sites in exactly that shape. It is NOT code when the opening line feeds
+# another language, or when the opening line carries `conventions: allow trap`
+# (a fixture that plants the traps on purpose, as this file's self-test does).
+FOREIGN = re.compile(r'\b(python[0-9.]*|perl|ruby|node|g?awk|jq|sqlite3|psql|'
+                     r'bc)\b|\.(py|pl|rb|js|json|awk|c|txt|md)\b')
+ALLOWTRAP = re.compile(r'conventions:\s*allow\s+trap')
+GAP = r'(?:[ \t]|\\\n)+'
+COUNT = re.compile(r'(?<![\w/.-])(?:[ef]?grep|pgrep)((?:' + GAP +
+                   r'[^\s|;&()]+)*?)' + GAP.replace('+', '*') +
+                   r'\|\|' + GAP.replace('+', '*') + r'echo[ \t]+0\b')
+COUNTOPT = re.compile(r'^(?:--count|-[A-Za-z]*c[A-Za-z]*)$')
+REDIR = re.compile(r'(?<![<0-9&>])<[ \t]*(?![<&(>])([^\s;&|()]+)[ \t]+'
+                   r'2>[ \t]*/dev/null')
+
+
+def mask(txt):
+    """txt with its NON-CODE blanked, same length and newlines kept, so a
+    match position is a line number. Comments, and heredoc bodies no shell
+    reads, become spaces. QUOTED LITERAL text becomes `x`, so a quoted word
+    stays one word and a message naming a trap is not a finding, while an
+    expansion inside double quotes stays visible and `"$(...)"` is lexed as
+    the code it is."""
+    out = list(txt)
+    n = len(txt)
+    def blank(a, b, ch=' '):
+        for k in range(a, min(b, n)):
+            if out[k] != '\n':
+                out[k] = ch
+    i, pending = 0, []
+    stack = []          # 'dq', or a paren depth for each open $(
+    while i < n:
+        c = txt[i]
+        if stack and stack[-1] == 'dq':
+            if c == '\\':
+                blank(i, i + 2, 'x')
+                i += 2
+            elif c == '"':
+                stack.pop()
+                i += 1
+            elif txt.startswith('$(', i) and not txt.startswith('$((', i):
+                stack.append(0)
+                i += 2
+            elif c == '$':
+                i += 1
+                while i < n and (txt[i].isalnum() or txt[i] in '_{}#?@*!-'):
+                    i += 1
+            else:
+                blank(i, i + 1, 'x')
+                i += 1
+            continue
+        if c == '\\':
+            i += 2
+        elif c == '"':
+            stack.append('dq')
+            i += 1
+        elif c == "'":
+            j = txt.find("'", i + 1)
+            j = n if j < 0 else j
+            blank(i + 1, j, 'x')
+            i = j + 1
+        elif c == '#' and (i == 0 or txt[i - 1] in ' \t\n;&|('):
+            j = txt.find('\n', i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif txt.startswith('$(', i):
+            stack.append(0)
+            i += 2
+        elif c == '(' and stack:
+            stack[-1] += 1
+            i += 1
+        elif c == ')' and stack:
+            if stack[-1]:
+                stack[-1] -= 1
+            else:
+                stack.pop()
+            i += 1
+        elif c == '<' and HEREDOC.match(txt, i):
+            m = HEREDOC.match(txt, i)
+            ls = txt.rfind('\n', 0, i) + 1
+            le = txt.find('\n', i)
+            opener = txt[ls:n if le < 0 else le]
+            code = not (FOREIGN.search(opener[:i - ls]) or
+                        ALLOWTRAP.search(opener))
+            pending.append((m.group(3), txt[i + 2:i + 3] == '-',
+                            bool(m.group(1) or m.group(2)), code))
+            i = m.end()
+        elif c == '\n' and pending:
+            i = bodies(txt, i + 1, pending, blank, out)
+            pending = []
+        else:
+            i += 1
+    return ''.join(out)
+
+
+def bodies(txt, start, pending, blank, out):
+    """Lex or blank each heredoc body, in the order they were opened, and
+    return the offset just past the last delimiter line. An UNQUOTED body is
+    expanded once by the outer shell, so `\\$` is the inner shell's `$`: the
+    backslash becomes a space, which keeps every offset."""
+    n = len(txt)
+    for word, tabs, quoted, code in pending:
+        pos = start
+        while pos < n:
+            e = txt.find('\n', pos)
+            e = n if e < 0 else e
+            line = txt[pos:e]
+            if (line.lstrip('\t') if tabs else line) == word:
+                if code:
+                    body = txt[start:pos]
+                    if not quoted:
+                        body = re.sub(r'\\([$`\\])', r' \1', body)
+                    out[start:pos] = mask(body)
+                else:
+                    blank(start, pos)
+                start = e + 1
+                break
+            pos = e + 1
+        else:
+            blank(start, n)
+            return n
+    return start
+
+
+def findings(path):
+    txt = open(path, encoding='utf-8', errors='replace').read()
+    code = mask(txt)
+    lines = txt.splitlines()
+    out = []
+    def hit(pos, what):
+        ln = code.count('\n', 0, pos) + 1
+        out.append((ln, "%s:%d: %s: %s"
+                    % (path, ln, what, lines[ln - 1].strip()[:50])))
+    for m in COUNT.finditer(code):
+        args = re.split(GAP, m.group(1).strip(' \t\\\n'))
+        if any(COUNTOPT.match(a) for a in args):
+            hit(m.start(), 'count-echo0')
+    for m in REDIR.finditer(code):
+        if txt[m.start(1):m.end(1)].strip('"\'') != '/dev/null':
+            hit(m.start(), 'redirect-order')
+    return [s for _, s in sorted(out)]
+
+
+bad = []
+for lst in sys.argv[1:]:
+    for p in open(lst).read().split('\n'):
+        if p:
+            bad += findings(p)
+print("\n".join(bad))
+PY
+}
 d_pyindent() {   # <file-list> -> one line per Python indent-step violation
   python3 - "$1" <<'PY'
 import sys, tokenize
@@ -644,10 +811,11 @@ PY
 }
 
 # --- the detectors are PROVEN TO FIRE, every run -----------------------------
-# Every rule above can only report what its detector detects, and four of them
+# Every rule above can only report what its detector detects, and five of them
 # lean on an external tool that may be missing or built without a feature:
-# rules 2, 3 and 7 need python3 or awk, and rule 8 needs dash and bash. EVERY
-# ONE OF THOSE DEGRADED TO SILENCE. Measured, before this section existed:
+# rules 2, 3, 7 and 11 need python3 or awk, and rule 8 needs dash and bash.
+# EVERY ONE OF THOSE DEGRADED TO SILENCE. Measured, before this section
+# existed:
 #
 #   python3 hidden      a planted 2-space Python indent -> rc=0, "10 python"
 #   grep without -P     a tabbed line -> count empty -> read as 0 tabs
@@ -842,6 +1010,55 @@ printf '#!/bin/bash\nexit 0\n'     > "$SELF/good.bash"
 prove 8-bash y "$(d_bashparse "$SELF/bad.bash")"
 prove 8-bash n "$(d_bashparse "$SELF/good.bash")"
 
+# The fixtures plant the traps ON PURPOSE, so their openers carry the marker
+# that tells rule 11 a heredoc body is not this file's code.
+cat > "$SELF/trap.bad.sh" <<'FIXTURE'   # conventions: allow trap
+#!/bin/sh
+n=$(grep -c x "$f" || echo 0)
+m=$(pgrep -fc foo || echo 0)
+k="$(grep --count -e y f || echo 0)"
+cat <"$f" 2>/dev/null
+x="$(wc -l < "$f" 2>/dev/null)"
+cat <'lit' 2>/dev/null
+ssh host <<EOF
+_hit=\$(ps | grep -c foo || echo 0)
+echo "lids: \$(grep -c lid f || echo 0)"
+tr '\0' ' ' < "/proc/\$_wp/environ" 2>/dev/null
+EOF
+sh <<'EOF'
+n=$(pgrep -c -x X || echo 0)
+EOF
+FIXTURE
+cat > "$SELF/trap.good.sh" <<'FIXTURE'   # conventions: allow trap
+#!/bin/sh
+# n=$(grep -c x "$f" || echo 0)
+echo 'grep -c x f || echo 0'
+_fail "1: grep -c || echo 0 did not print"
+[ "$(sh -c 'grep -c z || echo 0')" ]
+n=$(git rev-list --count HEAD || echo 0)
+n=$(grep -v c x || echo 0)
+n=$(grep -c x "$f" || :)
+cat 2>/dev/null <"$f"
+read -r x </dev/null 2>/dev/null
+sudo sh -c "wg pubkey < '$K'" 2>/dev/null
+python3 - <<'PY'
+if a < b 2>/dev/null: grep -c x || echo 0
+PY
+cat > "$T/f" <<'EOF'   # conventions: allow trap
+n=$(grep -c x f || echo 0)
+EOF
+FIXTURE
+printf '%s\n' "$SELF/trap.bad.sh" > "$SELF/traplist.bad"
+printf '%s\n' "$SELF/trap.good.sh" > "$SELF/traplist.good"
+# COUNTED, not just non-empty: each of the ten planted lines is its own shape
+# (option cluster, long option, double quotes, a quoted target, a heredoc body
+# a shell reads, escaped or not), and one that stopped matching would hide
+# behind the other nine.
+t=$(d_shtrap "$SELF/traplist.bad" | grep -c . || :)
+[ "$t" = 10 ] || t=
+prove 11-shtrap y "$t"
+prove 11-shtrap n "$(d_shtrap "$SELF/traplist.good")"
+
 # Rules 4, 5 and 6 are FILESYSTEM SHAPE, not a tool, so they cannot go silent
 # the way the five above did. Proven anyway: "cannot degrade" is not "cannot be
 # wrong", and until now the pass line had to admit they were unchecked.
@@ -896,7 +1113,7 @@ if [ -n "$bad" ]; then
   echo >&2
   echo 'A detector above is not working, so NOTHING ELSE RAN: every rule' >&2
   echo 'below would report clean whether the tree is clean or not. Fix the' >&2
-  echo 'tool (rules 2/3/7 need python3 or awk, rule 8 needs dash and' >&2
+  echo 'tool (rules 2/3/7/11 need python3 or awk, rule 8 needs dash and' >&2
   echo 'bash) rather than reading the result.' >&2
   exit 1
 fi
@@ -1087,6 +1304,24 @@ while IFS= read -r f; do
   prefix already namespaces '$PKGNAME', so this writes the name twice."
   fi
 done < "$FILES"
+
+# --- 11. NO QUIET SHELL TRAPS ------------------------------------------------
+# Two shapes that LOOK like error handling and do the opposite, each measured
+# in dash and found live across ~/src (2026-12-31, 17 and 84 sites):
+#   grep -c PAT F || echo 0   grep prints 0 AND exits 1 on no match, so the
+#                             fallback fires too and the value is "0\n0".
+#                             Use `|| :`, or `n=${n:-0}` for a missing file.
+#   cmd <"$f" 2>/dev/null     redirections apply LEFT TO RIGHT, so the open
+#                             fails while stderr is still the terminal and
+#                             prints the error it meant to hide. Swap them.
+# `</dev/null` always opens and is not a finding. A `sh -c "..."` string is
+# quoted text, not code. A heredoc body IS code unless its opening line feeds
+# another language; a fixture planting the traps on purpose marks its opening
+# line `conventions: allow trap`.
+out=$(d_shtrap "$FILES.sh" "$FILES.bash") ||
+  out='python3 failed to run the shell-trap check'
+[ -z "$out" ] || note "quiet shell traps:
+$(printf '%s' "$out" | sed 's/^/    /')"
 
 finish
 pass "$N files, $(( $(wc -l < "$FILES.sh") + $(wc -l < "$FILES.bash") ))\
