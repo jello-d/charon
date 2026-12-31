@@ -15,7 +15,17 @@
 #
 #   PASS  exit 0, and the LAST verdict line is `ok ...` or `skip ...`
 #   FAIL  anything else, each with its reason: a non-zero exit, a FAIL
-#         verdict, NO verdict at all, or an `ok` contradicted by the exit
+#         verdict, NO verdict at all, an `ok` contradicted by the exit, a
+#         process the test LEFT RUNNING, or the run.conf `timeout` reached
+#
+# ONE JAIL PER TEST (test/jail, a private pid namespace each): when a test
+# exits, the kernel kills everything it started, so nothing it backgrounded
+# can hang the run or disturb a later test (mux, 2026-12-31: a fake agent's
+# `while :` loop held a driver for 36 minutes). Before that teardown the
+# runner lists what is still alive in the test's namespace, which holds only
+# the test's own processes, and a leftover FAILS the test, named. About 21ms
+# a test. A run already inside a jail (TEST_JAILED set) or declared `nojail`
+# cannot see its tests' leftovers, and says so.
 #
 # A VERDICT LINE BEGINS with the word (`ok`, `skip`/`SKIP`, `FAIL`) followed by
 # a space, a colon or the end of the line. Anchored, because three runners
@@ -39,13 +49,15 @@
 #   timing          as if -t were always given
 #   retrace off     no `sh -x` re-run (a test with side effects outside $T)
 #   nojail REASON   run without a jail, saying why (else a missing jail FAILS)
+#   timeout N       a test running longer than N seconds is killed, with its
+#                   jail, and fails as TIMED OUT
 #   note TEXT       printed every run, before the summary (what this suite
 #                   does NOT cover); repeatable, one line each
 #
 # TEST_RUNNING_FILE=PATH, when set, holds the name of the test running (the
 # latest started, in lanes) and is emptied when the run ends: a caller that
-# bounds the run reads it after a hang. The jail clears the environment, so
-# a jailed run needs `keep TEST_RUNNING_FILE` and a path both sides see.
+# bounds the run reads it after a hang. The runner itself runs outside the
+# jails, so the path is the caller's own.
 set -u
 _me=test/run
 _dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -54,9 +66,8 @@ _die() { printf '%s: %s\n' "$_me" "$*" >&2; exit 2; }
 
 # --- run.conf -------------------------------------------------------------
 # A FUNCTION, because `set --` splits each line and a function's positional
-# parameters are its own: at top level it would eat the arguments that the
-# jail re-exec below forwards.
-_name=${_root##*/} _jobs=1 _time='' _retrace=1 _nojail='' _notes=''
+# parameters are its own: at top level it would eat the script's arguments.
+_name=${_root##*/} _jobs=1 _time='' _retrace=1 _nojail='' _notes='' _tmo=''
 _conf() {
   [ -f "$_dir/run.conf" ] || return 0
   _ln=0
@@ -77,6 +88,12 @@ _conf() {
       _retrace= ;;
     nojail) [ $# -ge 2 ] || _die "run.conf:$_ln: nojail wants a REASON"
       shift; _nojail=$* ;;
+    timeout) case $#:${2:-} in 2:0*|2:*[!0-9]*|2:) _die \
+        "run.conf:$_ln: timeout wants SECONDS >= 1" ;; 2:*) ;; *) _die \
+        "run.conf:$_ln: timeout wants SECONDS >= 1" ;; esac
+      command -v timeout >/dev/null 2>&1 \
+        || _die "run.conf:$_ln: timeout needs timeout(1), which is missing"
+      _tmo=$2 ;;
     note) [ $# -ge 2 ] || _die "run.conf:$_ln: note wants TEXT"
       shift; _notes="${_notes}note: $*
 " ;;
@@ -86,18 +103,79 @@ _conf() {
 }
 _conf
 
-# --- the jail -------------------------------------------------------------
-# THE WHOLE RUN IN ONE JAIL; TEST_JAILED says the decision is made. A repo
-# carrying no jail FAILS rather than silently running on the host, unless
-# run.conf says why it cannot (and the reason is printed every run).
-if [ -z "${TEST_JAILED:-}" ]; then
-  for _j in "$_dir/jail" "$_root/lib/test/jail"; do
-    [ -f "$_j" ] && exec sh "$_j" sh "$_dir/run" "$@"
+# --- inside one test's jail: run it, then list what it left running ------
+# `--inner NAME` is internal. The namespace holds only this test's
+# processes: pid 1 (the jail's init), this shell and whatever the test left.
+# BUILTINS ONLY in the scan (a glob, `read`), so it forks nothing that
+# would list itself.
+_left() {
+  _keep=' ' _p=$$
+  while [ "$_p" -gt 0 ]; do
+    _keep="$_keep$_p "
+    read -r _st 2>/dev/null < "/proc/$_p/stat" || break
+    _st=${_st##*) }
+    # shellcheck disable=SC2086  # the split IS the parse
+    set -- $_st
+    _p=$2
   done
-  [ -n "$_nojail" ] || _die "no jail (test/jail): vendor agent-tools'
+  _out=''
+  for _d in /proc/[0-9]*; do
+    _q=${_d#/proc/}
+    case $_keep in *" $_q "*) continue ;; esac
+    read -r _st 2>/dev/null < "$_d/stat" || continue
+    _c=${_st#*\(}; _c=${_c%\)*}
+    _s=${_st##*) }; _s=${_s%% *}
+    [ "$_s" = Z ] || _out="$_out $_c (pid $_q),"
+  done
+}
+# A GRACE of 2s, polled: a killed loop's current `sleep 1` outlives it by up
+# to a second (isfresh.t, psgrep.t), which ends on its own and is no hazard.
+# A clean test pays nothing; what is alive after the grace is reported.
+_leftovers() {
+  _i=0
+  _left
+  while [ -n "$_out" ] && [ "$_i" -lt 20 ]; do
+    sleep 0.1; _i=$((_i + 1)); _left
+  done
+  [ -z "$_out" ] || printf '%s\n' "${_out%,}" >&3
+}
+if [ "${1:-}" = --inner ]; then
+  [ $# = 2 ] || _die "--inner wants NAME"
+  # fd 3 is the report to the runner: closed for the test, so nothing it
+  # writes can read as a leftover. stdin is already /dev/null (`_one`).
+  sh "$_dir/$2.t" 3>&- && _r=0 || _r=$?
+  # The jail runs a VM or host-reason run UNJAILED (TEST_JAILED vm, host):
+  # the box's own processes would read as leftovers, so the scan is skipped
+  # and the runner is told, which says so.
+  # So does a caller that set TEST_JAILED=1 without a pid namespace, where
+  # pid 1 is the box's init rather than the jail's bwrap.
+  _p1=''
+  read -r _p1 2>/dev/null < /proc/1/stat || :
+  case ${TEST_JAILED:-}:$_p1 in
+  '1:1 (bwrap) '*) _leftovers ;;
+  *) printf '?%s\n' "${TEST_JAILED:-unset}" >&3 ;;
+  esac
+  exit "$_r"
+fi
+
+# --- the jail, one per test -----------------------------------------------
+# A repo carrying no jail FAILS rather than silently running on the host,
+# unless run.conf says why it cannot (and the reason is printed every run).
+# TEST_JAILED says a caller already decided (a VM, a host-reason run, or a
+# jail around the whole run): the tests then share it, which is said too.
+_jail='' _how=''
+if [ -n "${TEST_JAILED:-}" ]; then
+  _how="already jailed (TEST_JAILED=$TEST_JAILED): tests share it, so"
+  _how="$_how leftovers are not checked"
+else
+  for _j in "$_dir/jail" "$_root/lib/test/jail"; do
+    [ -f "$_j" ] && { _jail=$_j; break; }
+  done
+  if [ -z "$_jail" ]; then
+    [ -n "$_nojail" ] || _die "no jail (test/jail): vendor agent-tools'
   lib/test/jail, or declare \`nojail REASON\` in test/run.conf"
-  [ "${1:-}" = --one ] || printf 'note: running WITHOUT a jail: %s\n' \
-    "$_nojail"
+    _how="running WITHOUT a jail: $_nojail; leftovers are not checked"
+  fi
 fi
 
 # --- one test: the unit both a serial and a parallel run are made of ------
@@ -114,7 +192,14 @@ _one() {   # <name>
   # reads which test it was in. Lanes: the most recently started.
   [ -z "${TEST_RUNNING_FILE:-}" ] || printf '%s\n' "$1" >"$TEST_RUNNING_FILE"
   _a=$(_now)
-  sh "$_dir/$1.t" >"$_od/$1.out" 2>&1 </dev/null && _r=0 || _r=$?
+  # shellcheck disable=SC2086  # $_tmo is digits: the split IS the command
+  if [ -n "$_jail" ]; then
+    ${_tmo:+timeout -k 5 $_tmo} sh "$_jail" sh "$_dir/run" --inner "$1" \
+      >"$_od/$1.out" 2>&1 3>"$_od/$1.left" </dev/null && _r=0 || _r=$?
+  else
+    ${_tmo:+timeout -k 5 $_tmo} sh "$_dir/$1.t" \
+      >"$_od/$1.out" 2>&1 </dev/null && _r=0 || _r=$?
+  fi
   printf '%s %s\n' "$_r" $(( ($(_now) - _a) / 1000000 )) >"$_od/$1.rc"
 }
 # `--one SCRATCH NAME` is how a parallel lane runs a test: internal.
@@ -212,6 +297,7 @@ trap '_sig TERM 143' TERM
 trap '_sig HUP 129' HUP
 
 # --- run them -------------------------------------------------------------
+[ -z "$_how" ] || printf 'note: %s\n' "$_how"
 # `xargs -P` is not POSIX: proven by USING it, and a box without it runs
 # serially (said), rather than not at all.
 if [ "$_jobs" -gt 1 ] && ! printf 'x\n' | xargs -P 2 -I{} true 2>/dev/null
@@ -237,7 +323,7 @@ fi
 [ -z "${TEST_RUNNING_FILE:-}" ] || : >"$TEST_RUNNING_FILE"
 
 # --- classify, in order ---------------------------------------------------
-_ok=0 _skip=0 _bad='' _quiet='' _slow=
+_ok=0 _skip=0 _bad='' _quiet='' _slow='' _unj=''
 for _n in $_names; do
   [ -n "$_streamed" ] || cat "$_od/$_n.out" 2>/dev/null
   read -r _r _ms 2>/dev/null < "$_od/$_n.rc" || { _r=lost; _ms=0; }
@@ -246,6 +332,21 @@ for _n in $_names; do
   _slow="$_slow$_ms $_n
 "
   _v=$(grep -E '^(ok|skip|SKIP|FAIL)([ :]|$)' "$_od/$_n.out" | tail -1)
+  # A timeout and a leftover are decided FIRST: either can come with an exit
+  # status and a verdict that would otherwise read as a pass.
+  case $_tmo:$_r in
+  ?*:124|?*:137) _bad="$_bad$_n: TIMED OUT after ${_tmo}s (run.conf timeout)
+"; continue ;;
+  esac
+  _lf=''
+  [ ! -s "$_od/$_n.left" ] || read -r _lf < "$_od/$_n.left" || :
+  case $_lf in
+  '?'*) _unj=${_lf#?}; _lf='' ;;
+  esac
+  if [ -n "$_lf" ]; then
+    _bad="$_bad$_n: LEFT RUNNING when it exited: $_lf
+"; continue
+  fi
   case $_r:$_v in
   0:ok*) _ok=$((_ok + 1)) ;;
   0:skip*|0:SKIP*) _skip=$((_skip + 1)) ;;
@@ -270,7 +371,11 @@ done
 if [ -n "$_quiet" ] && [ -n "$_retrace" ]; then
   for _n in $_quiet; do
     printf '\n--- %s died without a verdict; last 15 lines of sh -x:\n' "$_n"
-    sh -x "$_dir/$_n.t" >"$_od/$_n.x" 2>&1 </dev/null
+    if [ -n "$_jail" ]; then
+      sh "$_jail" sh -x "$_dir/$_n.t" >"$_od/$_n.x" 2>&1 </dev/null
+    else
+      sh -x "$_dir/$_n.t" >"$_od/$_n.x" 2>&1 </dev/null
+    fi
     tail -15 "$_od/$_n.x"
   done
   # shellcheck disable=SC2016  # the backticks and $(...) are the text
@@ -284,6 +389,9 @@ if [ -n "$_time" ]; then
   done
   echo
 fi
+
+[ -z "$_unj" ] || printf '%s (TEST_JAILED=%s), %s\n' \
+  'note: the jail ran tests UNJAILED' "$_unj" 'so leftovers were not checked'
 
 # --- the verdict, LAST, where `| tail -1` sees it -------------------------
 printf '%s' "$_notes"
