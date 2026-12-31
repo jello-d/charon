@@ -2314,7 +2314,6 @@ supervise_sleep() {   # <marker-file> <source|""> <cmd...>
   fi
   "$@" &
   _svp=$!
-  trap 'kill -TERM "$_svp" 2>/dev/null' INT TERM HUP
   (
     trap - INT TERM HUP
     # NOT THE SYNC LOCK. Every profile shares one flock, held on fd 9 by
@@ -2333,6 +2332,14 @@ supervise_sleep() {   # <marker-file> <source|""> <cmd...>
     done
   ) &
   _svw=$!
+  # THE FORWARDING TRAP IS ARMED ONLY NOW, after the watcher is forked. Armed
+  # before, the watcher started life with it: a TERM landing before its own
+  # `trap -` ran the parent's handler (kill the command) and was swallowed,
+  # the watcher then looped forever, and the `wait` below with it. A command
+  # that ends at once (unison refusing a profile) is exactly that timing:
+  # measured, 100 back-to-back instant passes hung every time, and a hung
+  # pass holds the sync lock, so every later pass skips.
+  trap 'kill -TERM "$_svp" 2>/dev/null' INT TERM HUP
   _svr=0
   # 2>/dev/null: when a job dies by a signal, dash's `wait` prints "Killed"
   # or "Terminated" on ITS OWN stderr, a bare line in the journal after every

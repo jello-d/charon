@@ -135,6 +135,18 @@ for rc in 0 1 2 3; do
   [ -e "$T/mark" ] && fail "supervise_sleep wrote the marker with no suspend"
 done
 
+# AN INSTANT COMMAND, OVER AND OVER: the supervisor kills the watcher
+# microseconds after forking it. With the forwarding trap armed before the
+# fork, a TERM could land before the watcher's own `trap -` and be swallowed
+# by the inherited handler, and the supervisor waited on it forever (100
+# instant passes hung every time). Bounded, so a regression fails, not hangs.
+_inst=$(timeout 60 sh -c 'CHARON_LIB_ONLY=1 . "$1"; _i=0
+  while [ "$_i" -lt 300 ]; do supervise_sleep "$2" "" sh -c "exit 0"
+    _i=$((_i + 1)); done; echo "done $_i"' _ "$HERE/libexec/charon-sync" \
+  "$T/mark.inst" 2>&1) || :
+[ "$_inst" = "done 300" ] || fail "supervise_sleep hung over an instant"\
+" command (300 in a row, 60s bound): ${_inst:-no output}"
+
 # NO END LATENCY, through run_teed, which is how every pass runs. The watcher
 # is killed when the command ends, but a `sleep` it had started would hold the
 # output pipe for up to one interval and tee would wait for it. Measured with
