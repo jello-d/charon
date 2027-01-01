@@ -24,9 +24,9 @@ MNT=$T/mnt
 _umount() {
   fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || :
 }
-# harness_init's trap removes $T; make sure we unmount first or the rmdir of a
-# live mountpoint fails and leaves a stray FUSE process behind.
-trap '_umount; rm -rf "$T"' EXIT INT TERM
+# harness_init's trap removes $T; unmount first or the rmdir of a live
+# mountpoint fails and leaves a stray FUSE process behind.
+scratch_on_exit _umount
 
 export HOME=$T
 CFG=$T/cfg

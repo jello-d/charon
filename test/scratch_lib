@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# scratch_lib - a test's scratch directory, made safely, removed safely.
+# Sourced (POSIX sh, set -eu safe).
+# CANONICAL COPY: agent-tools lib/test/scratch_lib.
+# Repos vendor it byte-identical into test/; edit here, never a copy.
+#
+#   scratch_init [NAME]   make a fresh directory NAME.XXXXXX under
+#                         ${TMPDIR:-/tmp}, CHECK it, set T to it, and arm the
+#                         one EXIT trap, which removes it by its LITERAL path
+#   scratch_on_exit CMD   run CMD (a string, evaluated at exit, in a subshell)
+#                         before the removal; the last one added runs first;
+#                         one failing does not stop the rest or the removal
+#
+# THE TRAPS THIS EXISTS FOR, both measured across ~/src (2026-12-31):
+#
+# A DEFERRED REMOVAL. `trap 'rm -rf "$T"' EXIT` expands T when the trap
+# FIRES, on an exit path, with whatever T holds by then. mux's harness had
+# that shape and deleted its own repository (2026-09-30): `cd "$(mktemp -d)"`
+# on a failed mktemp is the cwd. 22 traps in 11 repos had it. Here the path
+# is checked when made (absolute, a directory, ours by name, never /, $HOME,
+# or the cwd or a parent of it) and baked into the trap then.
+#
+# A REPLACED TRAP. POSIX sh has one EXIT trap: a test that arms its own after
+# a harness armed one silently discards the harness's removal (vigilance:
+# 21 files). scratch_on_exit is the way to add cleanup; a later
+# `trap ... EXIT` in a file using this library is the bug it prevents.
+#
+# Exit status is kept: the trap ends with the status the script exited
+# with. INT, TERM and HUP exit 130, 143 and 129 through it.
+
+_scratch_steps=''
+
+# _scratch_bad <path> <name> -> why <path> is unusable, or nothing
+_scratch_bad() {
+  case $1 in
+  '') echo "mktemp gave no path"; return ;;
+  *"'"*) echo "a path holding a single quote cannot be baked in"; return ;;
+  /*) ;;
+  *) echo "not absolute (TMPDIR is relative?)"; return ;;
+  esac
+  [ -d "$1" ] && [ ! -L "$1" ] || { echo "not a directory"; return; }
+  case ${1##*/} in "$2".??????) ;;
+  *) echo "not a NAME.XXXXXX directory mktemp made for this"; return ;;
+  esac
+  _sr=$(cd -P -- "$1" && pwd -P) || { echo "cannot enter it"; return; }
+  _sh=$(cd -P -- "${HOME:-/}" 2>/dev/null && pwd -P) || _sh=${HOME:-/}
+  _sc=$(pwd -P)
+  case $_sr in /|"$_sh") echo "it is / or \$HOME"; return ;; esac
+  case $_sc/ in "$_sr"/*) echo "it is the cwd or a parent of it"; return ;;
+  esac
+}
+
+scratch_init() {   # [name]
+  if [ -n "${_SCRATCH_DIR:-}" ]; then
+    echo "scratch_init: called twice (T is $_SCRATCH_DIR)" >&2
+    return 2
+  fi
+  _sn=${1:-scratch}
+  case $_sn in ''|*[!A-Za-z0-9._-]*)
+    echo "scratch_init: NAME '$_sn' wants letters, digits, . _ -" >&2
+    return 2 ;;
+  esac
+  _sd=$(mktemp -d "${TMPDIR:-/tmp}/$_sn.XXXXXX") || _sd=''
+  _sw=$(_scratch_bad "$_sd" "$_sn")
+  if [ -n "$_sw" ]; then
+    echo "scratch_init: refusing [$_sd] as the scratch dir: $_sw" >&2
+    return 2
+  fi
+  # shellcheck disable=SC2034  # T is the CALLER's: the whole point
+  T=$_sd
+  _SCRATCH_DIR=$_sd
+  # EXPANDING NOW IS THE POINT: the literal is what the trap removes.
+  # shellcheck disable=SC2064
+  trap "_scratch_fire '$_sd'" EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+scratch_on_exit() {   # <command string>
+  [ -n "${_SCRATCH_DIR:-}" ] || {
+    echo "scratch_on_exit: scratch_init first" >&2; return 2; }
+  _sq=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+  _scratch_steps="( eval '$_sq' ) || :
+$_scratch_steps"
+}
+
+# The EXIT trap. <dir> is the literal baked in at scratch_init.
+_scratch_fire() {
+  _src=$?
+  set +e
+  trap '' HUP INT TERM
+  eval "$_scratch_steps"
+  # Re-checked at fire time: removed only while it is still that directory.
+  # conventions: allow trap (the literal was baked in by scratch_init)
+  [ -d "$1" ] && [ ! -L "$1" ] && rm -rf -- "$1"
+  exit "$_src"
+}

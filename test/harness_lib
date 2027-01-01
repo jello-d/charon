@@ -18,28 +18,16 @@
 harness_init() {   # <name>
   TEST_NAME=$1
   HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-  T=$(mktemp -d)
-  # CHECKED, THEN BAKED IN AS A LITERAL, per the standing rule that `rm -rf`
-  # never runs on a variable expansion. A single-quoted trap defers the
-  # expansion to FIRE TIME, which is usually an error path, so whatever the
-  # variable holds by then is what goes: that exact shape is how a sibling
-  # project's harness deleted its own working tree. Now `trap` prints the one
-  # path that can ever be removed and no later assignment can move it.
-  case $T in
-  /*/*) ;;
-  *) printf 'harness_init: refusing to arm cleanup for T=[%s]\n' "$T" >&2
-     exit 1 ;;
-  esac
-  _hi_c="'$T'"
-  # shellcheck disable=SC2064  # expanding NOW is the point; see above
-  trap "rm -rf -- $_hi_c" EXIT
-  # A SIGNAL MUST END THE TEST, not just clean up after it. With the delete on
-  # INT/TERM directly, a test killed by its runner's timeout deleted $T and then
-  # CARRIED ON, because a trap does not exit by itself: the next assertion read
-  # a record that had just been removed and reported a failure that never
-  # happened (freshness.t, its first run). Exiting fires the EXIT trap above.
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  # THE SCRATCH DIR (agent-tools' scratch_lib, vendored): CHECKED, THEN
+  # BAKED INTO THE TRAP AS A LITERAL, since a single-quoted `rm -rf "$T"`
+  # removes whatever T holds when it fires; that shape is how a sibling
+  # project's harness deleted its own working tree. A SIGNAL ENDS THE TEST
+  # through it (INT/TERM/HUP exit 130/143/129), not merely cleans up: a test
+  # killed by its runner's timeout once deleted $T and carried on. A test
+  # adds cleanup with scratch_on_exit, never a trap of its own, which would
+  # silently replace this one.
+  . "$HERE/test/scratch_lib"
+  scratch_init "$1" || exit 1
 }
 pass() { printf 'ok   %s%s\n' "$TEST_NAME" "${1:+ ($1)}"; }
 fail() { printf 'FAIL %s: %s\n' "$TEST_NAME" "$1" >&2; exit 1; }

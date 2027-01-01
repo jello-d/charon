@@ -34,11 +34,9 @@ _cleanup() {
     | while read -r _m; do fusermount3 -uz "$_m" 2>/dev/null; done
   return 0
 }
-_hc="'$T'"
-# shellcheck disable=SC2064  # the literal is the point, see harness_lib
-trap "_cleanup; rm -rf -- $_hc" EXIT
-trap 'exit 130' INT     # a signal ENDS the test; see harness_lib
-trap 'exit 143' TERM
+# before harness_init's removal of $T (scratch_lib), which also ends the
+# test on a signal
+scratch_on_exit _cleanup
 
 export CHARON_LIBEXEC=$HERE/libexec
 export HOME=$T
