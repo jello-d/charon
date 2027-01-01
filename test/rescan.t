@@ -1,5 +1,6 @@
 #!/bin/sh
-# rescan.t - the unwedge rescans a path the archive forgot, and only that.
+# rescan.t - the unwedge rescans a path the archive forgot, and only that:
+# a file identical on both sides, or a directory whose whole tree is.
 #
 # FORGOTTEN_ARCHIVE: a path on BOTH replicas with the same size and mtime
 # that the archive has no entry for, so every pass retries a create that can
@@ -118,6 +119,68 @@ _fail3 pdf.pdf
 [ -e "$_tmp" ] && fail "the temp beside a forgotten entry was not dropped"
 [ "$(cat "$T/rescans")" = 'charon-docs|pdf.pdf' ] \
   || fail "dropping the temp replaced the rescan: [$(cat "$T/rescans")]"
+_n=$((_n + 1))
+
+# --- 6. a forgotten DIRECTORY with the same tree: rescanned, scoped ---
+# manifestor, 2026-12-31: a directory landed in the cache behind unison's
+# back, identical to the remote's, and 99 passes retried creating it. The
+# directories' own sizes and mtimes differ (FUSE against local, and the copy
+# that made it), so only the entries decide.
+_tree() {   # <root>: one populated directory, files dated alike
+  mkdir -p "$1/Cal/tx (12)"
+  printf 'opf\n' > "$1/Cal/tx (12)/metadata.opf"
+  printf 'text\n' > "$1/Cal/tx (12)/tx - Unknown.txt"
+  touch -d '2026-12-18 16:18' "$1/Cal/tx (12)/metadata.opf" \
+    "$1/Cal/tx (12)/tx - Unknown.txt"
+}
+_tree "$T/src/D"; _tree "$T/cache/D"
+touch -d '2026-12-31 18:06' "$T/cache/D/Cal"   # the directory's own date
+# a temp inside the tree is never content, so it cannot make the trees differ
+printf 'part' > "$T/cache/D/Cal/tx (12)/.unison.new.opf.abc123.unison.tmp"
+_fail3 Cal
+[ "$(cat "$T/rescans")" = 'charon-docs|Cal' ] \
+  || fail "a forgotten directory with the same tree was not rescanned:" \
+          "[$(cat "$T/rescans")] $(cat "$T/out")"
+grep -q 'NOTHING it can do' "$T/out" \
+  && fail "claimed it could do nothing after rescanning a dir: $(cat "$T/out")"
+rm -f "$T/cache/D/Cal/tx (12)/.unison.new.opf.abc123.unison.tmp"
+_n=$((_n + 1))
+
+# --- 7. a forgotten directory whose tree DIFFERS: a human, no rescan ---
+printf 'changed here\n' > "$T/cache/D/Cal/tx (12)/tx - Unknown.txt"
+touch -d '2026-12-18 16:18' "$T/cache/D/Cal/tx (12)/tx - Unknown.txt"
+_fail3 Cal
+[ ! -s "$T/rescans" ] || fail "rescanned a forgotten directory whose tree" \
+  "differs (size): $(cat "$T/rescans")"
+grep -q 'NOTHING it can do' "$T/out" \
+  || fail "a differing forgotten dir got no hand-over: $(cat "$T/out")"
+printf 'text\n' > "$T/cache/D/Cal/tx (12)/tx - Unknown.txt"   # same size...
+_fail3 Cal
+[ ! -s "$T/rescans" ] || fail "rescanned a forgotten directory whose tree" \
+  "differs (mtime): $(cat "$T/rescans")"
+printf 'extra\n' > "$T/cache/D/Cal/only here.txt"
+touch -d '2026-12-18 16:18' "$T/cache/D/Cal/tx (12)/tx - Unknown.txt"
+_fail3 Cal
+[ ! -s "$T/rescans" ] || fail "rescanned a forgotten directory with an" \
+  "entry only one side has: $(cat "$T/rescans")"
+rm -f "$T/cache/D/Cal/only here.txt"
+_n=$((_n + 1))
+
+# --- 8. a forgotten directory that is EMPTY in the cache: rmdir, no rescan ---
+mkdir -p "$T/src/D/Emp/inner" "$T/cache/D/Emp"
+printf 'x' > "$T/src/D/Emp/inner/f"
+_fail3 Emp
+[ -e "$T/cache/D/Emp" ] && fail "an empty forgotten cache dir was not removed"
+[ -f "$T/src/D/Emp/inner/f" ] || fail "the remote side was touched"
+[ ! -s "$T/rescans" ] || fail "rescanned where an rmdir was the lever"
+grep -q "'Emp' was an EMPTY directory" "$T/out" \
+  || fail "the rmdir was not reported: $(cat "$T/out")"
+grep -q 'NOTHING it can do' "$T/out" \
+  && fail "claimed it could do nothing after the rmdir: $(cat "$T/out")" || :
+# ...but never a cache-only directory: that may be a folder waiting to upload
+mkdir -p "$T/cache/D/Mine"
+_fail3 Mine
+[ -d "$T/cache/D/Mine" ] || fail "removed an empty dir the remote lacks"
 _n=$((_n + 1))
 
 pass "$_n cases, and the runner scopes a pass with -path"

@@ -239,8 +239,12 @@ chances has demonstrably not helped. A path that is identical on both replicas
 but missing from the archive (a forgotten archive entry, which no temp drop can
 reach) is rescanned on its own, which commits the entry; that rescan is an
 ordinary pass scoped to one path, under the same lock, sleep handling and
-pull-only rules. Where there is neither a temp to drop nor a forgotten entry (a
-scan failure has neither) it says so rather than claiming an intervention it
+pull-only rules. The same holds for a forgotten DIRECTORY whose whole tree
+matches on both replicas (the same entries, and each file the same size and
+mtime); one whose cache copy is empty is removed instead, so the next pass
+makes it, and one whose tree differs is left for a human. Where there is
+neither a temp to drop nor a forgotten entry in reach (a scan failure has
+neither) it says so rather than claiming an intervention it
 cannot make, which is itself the signal that the fault needs a human. An
 interrupted or timed-out pass does not count towards the streak, so a genuinely
 resuming large transfer never reaches the threshold. It acts once per fault and

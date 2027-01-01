@@ -1824,7 +1824,9 @@ wedge_remedy() {   # <class> <profile> <path>
         "${APP_NAME%% *}" "$2"
       printf ' depends on the cache copy: if it is EMPTY, rmdir it and the next'
       printf ' pass does a plain local mkdir; if it is POPULATED, use a scoped'
-      printf ' rescan (-path) to commit the entry.' ;;
+      printf ' rescan (-path) to commit the entry. The unwedge does both itself'
+      printf ' when the cache copy is empty or its tree matches the one on the'
+      printf ' remote; a tree that DIFFERS is yours to reconcile first.' ;;
     SCAN_ERROR)
       printf 'unison could not READ this path (a scan or digest failure, not a'
       printf ' transfer one), so there is no temp to drop and no amount of'
@@ -2011,7 +2013,8 @@ unwedge_profile() {   # <profile>
     || _uwv=
   # TWO LEVERS, in this order. The temp drop does not ask the class: a temp is
   # never content, so dropping one is harmless even where it is not the cause.
-  # The RESCAN does ask, and only for FORGOTTEN_ARCHIVE (see rescan_forgotten).
+  # The RESCAN does ask: a forgotten file, or a forgotten directory whose tree
+  # matches (see rescan_forgotten).
   if [ "$_uwk" -gt 0 ]; then
     log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running;"\
              "dropping $_uwk transfer temp(s) so the next pass starts clean"\
@@ -2023,43 +2026,100 @@ unwedge_profile() {   # <profile>
   [ "$_uwk" -gt 0 ] && return 0
   log_warn "profile '$1' has $_uwn path(s) failing $_uwa passes running and"\
            "charon has NOTHING it can do: there are no transfer temps to"\
-           "drop and no forgotten archive entry to rescan, so it needs a"\
-           "human. Paths: $_uwl${_uwv:+ -> $_uwv}"
+           "drop and no forgotten archive entry it can safely rescan, so it"\
+           "needs a human. Paths: $_uwl${_uwv:+ -> $_uwv}"
   return 0
 }
 
+# A directory tree as a comparison of CONTENT: each entry's type and path,
+# and a file's size and whole-second mtime. Directory sizes and mtimes are
+# left out, because a FUSE mount and a local filesystem report different ones
+# for the same tree (measured: 0 against 14, and the cache directory dated by
+# the copy that made it). Temps are pruned: never content.
+dir_tree_sig() {   # <dir>
+  ( cd "$1" 2>/dev/null || exit 1
+    find . -name "$CRUMB_GLOB" -prune -o ! -name . \
+      \( -type f -printf 'f %s %Ts %P\n' -o -printf '%y %P\n' \) ) \
+    | LC_ALL=C sort
+}
+
+# What a FORGOTTEN_DIR path is, for the unwedge: identical (populated on both
+# sides with the same content: a rescan commits it), empty (both sides have
+# it and the cache copy holds nothing: rmdir it and the next pass makes it),
+# or differ (real divergence, or a shape charon will not guess at: a human).
+forgotten_dir_state() {   # <mount-dir> <cache-dir>
+  if [ ! -d "$1" ] || [ -L "$1" ] || [ ! -d "$2" ] || [ -L "$2" ]; then
+    printf 'differ\n'; return 0
+  fi
+  dir_has_entries "$2" || { printf 'empty\n'; return 0; }
+  _fdm=$(dir_tree_sig "$1"); _fdc=$(dir_tree_sig "$2")
+  # NON-EMPTY as well as equal: two failed listings compare equal.
+  if [ -n "$_fdm" ] && [ "$_fdm" = "$_fdc" ]; then
+    printf 'identical\n'
+  else
+    printf 'differ\n'
+  fi
+}
+
 # AN ARCHIVE THAT FORGOT A PATH IS CLEARED BY A SCOPED RESCAN, and nothing
-# else charon could do reaches it. FORGOTTEN_ARCHIVE means the path is on BOTH
-# replicas with the same size and mtime while the archive has no entry, so
-# every pass retries a create that can never succeed (manifestor, 2026-11-05:
-# eight passes, and the temp drop announced an intervention and changed
-# nothing). A rescan of just that path commits the entry. It is a real unison
-# pass, under the same lock, sleep supervision and pull-only flags as any
-# other, so it can do nothing a normal pass could not; if the two copies were
-# not in fact identical it resolves them exactly as a pass would. 0 when it
-# rescanned something, 1 when no path was in this class.
+# else charon could do reaches it. The path is on BOTH replicas with the same
+# content while the archive has no entry, so every pass retries a create that
+# can never succeed: a file (FORGOTTEN_ARCHIVE; manifestor, 2026-11-05, eight
+# passes) or a directory whose whole tree matches (FORGOTTEN_DIR; manifestor,
+# 2026-12-31, 99 passes, cleared by exactly this rescan by hand). It is a real
+# unison pass, under the same lock, sleep supervision and pull-only flags as
+# any other, so it can do nothing a normal pass could not. A forgotten
+# directory whose cache copy is EMPTY is removed instead (rmdir refuses
+# anything else), so the next pass makes it. 0 when a lever applied, 1 when
+# no path was in reach.
 rescan_forgotten() {   # <profile> <paths, one per line>
-  _rfl=$(printf '%s\n' "$2" | while IFS= read -r _rfp; do
-      [ -n "$_rfp" ] || continue
-      _rff=$(wedge_facts "$1" "$_rfp")
-      # shellcheck disable=SC2086  # the four facts are single words BY CONTRACT
-      [ "$(wedge_class $_rff)" = FORGOTTEN_ARCHIVE ] && printf '%s\n' "$_rfp"
-    done)
-  [ -n "$_rfl" ] || return 1
-  log_warn "profile '$1': $(printf '%s\n' "$_rfl" | wc -l | tr -d ' ')"\
+  _rfrr=$(resolve_profile_roots "$1" 2>/dev/null) || return 1
+  _rfm=${_rfrr%%|*}; _rfrest=${_rfrr#*|}; _rfc=${_rfrest%%|*}
+  _rfl=; _rfd=1
+  while IFS= read -r _rfp; do
+    [ -n "$_rfp" ] || continue
+    _rff=$(wedge_facts "$1" "$_rfp")
+    # shellcheck disable=SC2086  # the four facts are single words BY CONTRACT
+    case $(wedge_class $_rff) in
+      FORGOTTEN_ARCHIVE) ;;
+      FORGOTTEN_DIR)
+        case $(forgotten_dir_state "$_rfm/$_rfp" "$_rfc/$_rfp") in
+          identical) ;;
+          empty)
+            if rmdir -- "$_rfc/$_rfp" 2>/dev/null; then
+              log_warn "profile '$1': '$_rfp' was an EMPTY directory in the"\
+                       "cache with no archive entry; removed it, so the next"\
+                       "pass makes it afresh"
+              _rfd=0
+            fi
+            continue ;;
+          *) continue ;;
+        esac ;;
+      *) continue ;;
+    esac
+    _rfl="$_rfl$_rfp
+"
+  done <<PATHS
+$2
+PATHS
+  [ -n "$_rfl" ] || return "$_rfd"
+  log_warn "profile '$1': $(printf '%s' "$_rfl" | wc -l | tr -d ' ')"\
            "path(s) are identical on both sides but missing from the archive;"\
            "rescanning each on its own to commit the entry"
-  printf '%s\n' "$_rfl" | while IFS= read -r _rfp; do
+  while IFS= read -r _rfp; do
+    [ -n "$_rfp" ] || continue
     _rfr=0
     run_unison_guarded "charon-$1" "" "" "$(profile_source_name "$1")" \
-      "$_rfp" || _rfr=$?
+      "$_rfp" </dev/null || _rfr=$?
     if [ "$_rfr" = 0 ]; then
       log_warn "  '$_rfp': archive entry committed; the next pass should pass"
     else
       log_warn "  '$_rfp': the rescan exited $_rfr, so this needs a human:"\
                "$(wedge_remedy FORGOTTEN_ARCHIVE "$1" "$_rfp")"
     fi
-  done
+  done <<PATHS
+$_rfl
+PATHS
   return 0
 }
 
