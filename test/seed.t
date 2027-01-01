@@ -204,6 +204,57 @@ RCLONE_COPY_RC=1 seed_full >/dev/null 2>&1; rc=$?
   || fail "a failed copy aborted the remaining profiles; seeding is resumable
     and must attempt each ($(_copies))"
 
+#### ONCE UNISON KEEPS A CACHE, NO SEED TOUCHES IT ####
+# Every install used to bulk-copy the remote into caches unison already kept.
+# A directory new on the remote then landed with no archive entry and wedged
+# every pass (manifestor, 2026-12-31, 99 passes); and `rclone copy` overwrites
+# an unsynced local edit. A seed is for a fresh box or an empty profile only.
+: > "$T/uni/ar0123456789abcdef"
+# earlier cases' seeds made the (empty) destinations; start from none
+rmdir "$T/cache/Media/wallpaper" "$T/cache/Media" "$T/cache/Docs" 2>/dev/null \
+  || :
+[ -e "$T/cache/Media" ] && fail "harness: the Media cache is not empty"
+mkdir -p "$T/cache/Docs"; printf 'x' > "$T/cache/Docs/kept.txt"
+_reset
+LOG_LEVEL=3 seed_profile documents Docs > "$T/seedout" 2>&1 \
+  || fail "a skipped seed reported failure: $(cat "$T/seedout")"
+[ -z "$(_copies)" ] || fail "seeded a populated cache unison already keeps:" \
+  "$(_copies)"
+grep -q "not seeding 'Docs': unison already keeps" "$T/seedout" \
+  || fail "the skipped seed did not say why: $(cat "$T/seedout")"
+_reset
+seed_profile media Media/wallpaper >/dev/null 2>&1
+_copies | grep -q 'gd:Media/wallpaper' \
+  || fail "an EMPTY profile cache on a syncing box was not seeded: $(_copies)"
+_reset
+seed_full >/dev/null 2>&1 || :
+_c=$(_copies)
+printf '%s\n' "$_c" | grep -q 'gd:Docs' \
+  && fail "seed_full copied into the kept Docs cache: $_c" || :
+printf '%s\n' "$_c" | grep -q 'gd:Media ' \
+  || fail "seed_full skipped the empty Media profile: $_c"
+# install decides whether to launch the background seed at all, and says so
+launch_full_seed() { echo launched >> "$T/launch.log"; }
+: > "$T/launch.log"
+LOG_LEVEL=3 install_full_seed > "$T/seedout" 2>&1
+grep -q launched "$T/launch.log" \
+  || fail "install did not launch a seed for the empty Media profile"
+grep -q 'no bulk seed for documents: unison already keeps' "$T/seedout" \
+  || fail "install did not name the kept profile: $(cat "$T/seedout")"
+mkdir -p "$T/cache/Media"; printf 'x' > "$T/cache/Media/kept.jpg"
+: > "$T/launch.log"
+LOG_LEVEL=3 install_full_seed > "$T/seedout" 2>&1
+[ -s "$T/launch.log" ] && fail "install launched a seed with every cache kept"
+grep -q 'no bulk seed for documents media:' "$T/seedout" \
+  || fail "install did not say why no seed ran: $(cat "$T/seedout")"
+# no archive at all is a fresh join: a partial cache still resumes its seed
+rm -f "$T/uni/ar0123456789abcdef"
+_reset
+seed_profile documents Docs >/dev/null 2>&1
+_copies | grep -q 'gd:Docs' \
+  || fail "a fresh box (no archives) did not resume into its partial cache"
+rm -f "$T/cache/Docs/kept.txt" "$T/cache/Media/kept.jpg"
+
 #### PROVIDER=none cannot bulk-seed, and that is NOT a failure ####
 # Seeding is an optimisation: the reconciler populates the cache anyway.
 cat > "$CFG/sources.d/byo.conf" <<EOF

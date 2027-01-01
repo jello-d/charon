@@ -1513,10 +1513,35 @@ seed_freshness_ok() {   # <source> -> 0 seed, 1 do not
   return 0
 }
 
+# Is a seed into this profile's cache wanted at all? Only while unison does
+# not yet keep it: this box has no archives (a fresh join, whose interrupted
+# first seed may resume on the next install), or the profile's cache subtree
+# is empty. Past that, a bulk copy lands remote objects in the cache behind
+# unison's back: a directory new on the remote arrives with no archive entry
+# and wedges every pass as FORGOTTEN_DIR (manifestor, 2026-12-31: a routine
+# reinstall, 99 passes), and `rclone copy` overwrites a local edit that has
+# not synced yet with the remote's older copy.
+seed_wanted() {   # <profile> <cache-root>
+  for _swa in "$UNISON_DIR"/ar*; do
+    [ -e "$_swa" ] || return 0
+    break
+  done
+  # "Empty" means holds no FILE: the priority seed leaves its own (empty)
+  # destination directory behind, and that must not cancel the full seed.
+  _sws=$(profile_subtree "$1")
+  [ -d "$2${_sws:+/$_sws}" ] || return 0
+  [ -z "$(find "$2${_sws:+/$_sws}" ! -type d -print 2>/dev/null \
+          | head -n 1)" ]
+}
+
 seed_profile() {   # <profile> <subtree>
   _ss=$(profile_source_name "$1"); [ -n "$_ss" ] || return 0
   _sc=$(source_get "$_ss" CACHE_ROOT); [ -n "$_sc" ] || return 0
   [ -n "$2" ] || return 0
+  if ! seed_wanted "$1" "$_sc"; then
+    log_info "not seeding '$2': unison already keeps profile '$1's cache"
+    return 0
+  fi
   seed_freshness_ok "$_ss" || return 0
   "$CHARON_LIBEXEC/charon-source" seed "$_ss" "$2" "$_sc/$2" || {
     log_warn "seed of '$2' incomplete (offline or rate-limited; the timers"\
@@ -2887,6 +2912,30 @@ do_status() {
 
 # `config` was the old name; it only ever printed where things live.
 
+# The background seed runs where an INFO line is discarded, so whether it has
+# anything to do is decided, and said, here, at install time.
+install_full_seed() {
+  _isw=; _iso=
+  for p in $(full_profiles); do
+    _isc=$(source_get "$(profile_source_name "$p")" CACHE_ROOT)
+    if seed_wanted "$p" "$_isc"; then _isw="$_isw $p"; else _iso="$_iso $p"; fi
+  done
+  [ -z "$_iso" ] || log_info "install: no bulk seed for$_iso: unison already"\
+                             "keeps their caches"
+  [ -z "$_isw" ] || launch_full_seed
+}
+
+launch_full_seed() {
+  if command -v systemd-run >/dev/null 2>&1 \
+     && systemd-run --user --collect --unit=charon-seed-initial \
+          "$_self" seed-full >/dev/null 2>&1; then
+    log_info "install: full bulk seed launched (unit charon-seed-initial)"
+  else
+    setsid "$_self" seed-full </dev/null >/dev/null 2>&1 &
+    log_info "install: full bulk seed launched (detached)"
+  fi
+}
+
 do_install() {
   log_info "install: commencing"
   check_install_prereqs
@@ -2915,14 +2964,7 @@ do_install() {
   # (fast/parallel/resumable rclone copy, not a cold unison-over-FUSE crawl).
   # shellcheck disable=SC2046
   seed_priority || true
-  if command -v systemd-run >/dev/null 2>&1 \
-     && systemd-run --user --collect --unit=charon-seed-initial \
-          "$_self" seed-full >/dev/null 2>&1; then
-    log_info "install: full bulk seed launched (unit charon-seed-initial)"
-  else
-    setsid "$_self" seed-full </dev/null >/dev/null 2>&1 &
-    log_info "install: full bulk seed launched (detached)"
-  fi
+  install_full_seed
   log_info "install: complete"
 }
 
