@@ -9,6 +9,8 @@
 # Fedora/RHEL (dnf) and Arch (pacman) deps_install finds the package from
 # the probe itself; a trailing `dnf:<pkg>` or `pacman:<pkg>` field
 # overrides that (`-`: none there). DEPS_OS_RELEASE is a seam (os-release).
+# A dep line ending in `\` (before any comment) continues on the next line,
+# so the list keeps to 80 columns; a whole comment line never continues.
 
 # deps_lines: the list on stdin, validated, one dep per line as
 # "<scope> <kind> <arg> <pkg>", comments (whole or trailing), overrides and
@@ -16,10 +18,20 @@
 # consumer reads exit 2 from `setup.sh deps` as "not adopted". Lines before
 # the bad one are already printed, so use the output only on 0.
 deps_lines() {
-  _dl_n=0
+  _dl_n=0; _dl_acc=; _dl_at=
   while IFS= read -r _dl || [ -n "$_dl" ]; do
     _dl_n=$((_dl_n + 1))
     _dl=${_dl%%#*}
+    _dl_r=${_dl%"${_dl##*[![:space:]]}"}
+    case $_dl_r in
+    *\\) _dl_acc="$_dl_acc${_dl_r%?} "; _dl_at=${_dl_at:-$_dl_n}
+         continue ;;
+    esac
+    if [ -n "$_dl_at" ]; then
+      _dl="$_dl_acc$_dl"; _dl_acc=; _dl_m=$_dl_n; _dl_n=$_dl_at; _dl_at=
+    else
+      _dl_m=
+    fi
     set -f
     # shellcheck disable=SC2086  # the split IS the parse
     set -- $_dl
@@ -33,7 +45,7 @@ deps_lines() {
     *) echo "deps:$_dl_n: unknown scope '$1'" >&2; return 1 ;;
     esac
     case $2 in
-    cmd|file|py|gst) ;;
+    cmd|file|py|gst|pc) ;;
     gi) case $3 in
         ?*-?*) ;;
         *) echo "deps:$_dl_n: gi wants NS-VER, got '$3'" >&2; return 1 ;;
@@ -49,7 +61,11 @@ deps_lines() {
       esac
     done
     printf '%s\n' "$_dl_d"
+    [ -z "$_dl_m" ] || _dl_n=$_dl_m
   done
+  if [ -n "$_dl_at" ]; then
+    echo "deps:$_dl_at: a continued line runs past the end" >&2; return 1
+  fi
 }
 
 # deps_probe <kind> <arg>: 0 present, 1 missing, 3 the probe's own TOOL is
@@ -88,6 +104,10 @@ except (ValueError, ImportError):
     command -v gst-inspect-1.0 > /dev/null 2>&1 ||
       { DEPS_TOOL=gst-inspect-1.0; return 3; }
     gst-inspect-1.0 --exists "$2" > /dev/null 2>&1 || return 1 ;;
+  pc)
+    command -v pkg-config > /dev/null 2>&1 ||
+      { DEPS_TOOL=pkg-config; return 3; }
+    pkg-config --exists "$2" > /dev/null 2>&1 || return 1 ;;
   *) return 1 ;;
   esac
 }
@@ -99,6 +119,7 @@ deps_tool_pkg() {
   py) echo python3 ;;
   gi) echo python3-gi ;;
   gst) echo gstreamer1.0-tools ;;
+  pc) echo pkg-config ;;
   esac
 }
 
@@ -109,6 +130,7 @@ deps_tool_dep() {
   py) echo "cmd python3 python3" ;;
   gi) echo "cmd python3 python3"; echo "py gi python3-gi" ;;
   gst) echo "cmd gst-inspect-1.0 gstreamer1.0-tools" ;;
+  pc) echo "cmd pkg-config pkg-config" ;;
   esac
 }
 
@@ -147,6 +169,7 @@ deps_what() {
   py) echo "the Python module $2" ;;
   gi) echo "the GObject typelib $2" ;;
   gst) echo "the GStreamer element $2" ;;
+  pc) echo "the pkg-config module $2" ;;
   *) echo "$1 $2" ;;
   esac
 }
@@ -253,8 +276,18 @@ DEPS_EOF
 # deps_note <list file> <kind> <arg>: what the list says about one dep: the
 # comment lines directly above it and its trailing comment, for a dep no
 # apt package provides (the list says where it comes from).
+# _deps_join <list file>: the file with each continued dep line joined
+# (comment lines as they are: stripped of the comment, one ends in no `\`),
+# for the readers that see comments.
+_deps_join() {
+  awk '{ b = $0; sub(/#.*/, "", b) }
+    b ~ /\\[[:space:]]*$/ {
+      sub(/\\[[:space:]]*$/, "", b); acc = acc b " "; next }
+    { print acc $0; acc = "" }' "$1"
+}
+
 deps_note() {
-  awk -v k="$2" -v a="$3" '
+  _deps_join "$1" | awk -v k="$2" -v a="$3" '
     /^[[:space:]]*#/ { sub(/^[[:space:]]*#[[:space:]]?/, ""); c = c "  " $0 "\n"
                        next }
     NF == 0 { c = ""; next }
@@ -263,18 +296,18 @@ deps_note() {
       split($0, f, /[[:space:]]+/)
       if (f[2] == k && f[3] == a) {
         printf "%s", c; if (t != "") print "  " t; exit }
-      c = "" }' "$1"
+      c = "" }'
 }
 
 # deps_override <list file> <kind> <arg> <mgr>: the list's `<mgr>:<pkg>`
 # field for that dep, the package alone; nothing when it has none.
 deps_override() {
-  awk -v k="$2" -v a="$3" -v m="$4:" '
+  _deps_join "$1" | awk -v k="$2" -v a="$3" -v m="$4:" '
     { sub(/#.*/, "") }
     NF < 5 || $2 != k || $3 != a { next }
     { for (i = 5; i <= NF; i++)
         if (index($i, m) == 1) { print substr($i, length(m) + 1); exit } }
-  ' "$1"
+  '
 }
 
 # deps_missing <list file> [scope...]: the deps of those scopes (default
@@ -330,6 +363,7 @@ _deps_dnf_specs() {
         "/usr/lib/girepository-1.0/$2.typelib" ;;
   gst) printf '%s\n' "gstreamer1(element-$2)()(64bit)" \
          "gstreamer1(element-$2)" ;;
+  pc) printf '%s\n' "pkgconfig($2)" ;;
   esac
 }
 
@@ -345,6 +379,7 @@ _deps_pacman_res() {
       printf '%s\n' "^usr/lib/python3[^/]*/site-packages/$_dpr_m$_dpr_t" \
         "^usr/lib/python3[^/]*/$_dpr_m$_dpr_t" ;;
   gi) printf '%s\n' "^usr/lib/girepository-1\\.0/$_dpr_e\\.typelib\$" ;;
+  pc) printf '%s\n' "^usr/(lib|share)/pkgconfig/$_dpr_e\\.pc\$" ;;
   esac
 }
 
@@ -481,6 +516,12 @@ deps_install() {
   apt) set -- apt-get install ;;
   dnf) set -- dnf install ;;
   pacman) set -- pacman -S --needed
+    # Never a bare -Sy here: on Arch that is a partial upgrade.
+    if ! pacman -Si pacman > /dev/null 2>&1; then
+      echo "deps: pacman's package database is not fetched; fetch it with" \
+        "a full upgrade (sudo pacman -Syu), then run this again" >&2
+      return 1
+    fi
     if ! pacman -Fl pacman > /dev/null 2>&1; then
       echo "deps: pacman's file database maps a dep to its package and is" \
         "not fetched; that needs root: sudo pacman -Fy"
