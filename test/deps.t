@@ -94,6 +94,11 @@ chmod +x "$T/dstub/apt-get" "$T/dstub/sudo"
 DLOG=$T/dlog DHAVE=$T/dhave
 export DLOG DHAVE
 printf 'runtime file %s-a pkg-a\n' "$DHAVE" > "$T/dlist"
+# The family is this fixture's, never the host's: on a Fedora or Arch box
+# the host's os-release would take dnf or pacman, and no apt-get would run.
+printf 'ID=ubuntu\n' > "$T/os-release"
+DEPS_OS_RELEASE=$T/os-release
+export DEPS_OS_RELEASE
 di() {   # the setup.sh, the stubs first on PATH and the list a seam
   ( PATH="$T/dstub:$PATH"; CHARON_DEPS_LIST="$T/dlist"
     export PATH CHARON_DEPS_LIST
