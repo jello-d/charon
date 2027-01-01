@@ -633,6 +633,11 @@ import re, sys
 #   bg-function     `fn args &` then `$!`: in dash the pid is the SUBSHELL
 #                   running fn, so `kill $!` leaves fn's command running
 #                   (bash execs a last command; dash, measured, does not).
+#   trap-defer      `trap 'rm -rf "$T"' EXIT` expands T when the trap FIRES,
+#                   on an exit path, with whatever T holds then (mux's
+#                   harness deleted its own repository). In double quotes
+#                   only an escaped `\$` defers. A trap calling a function
+#                   that removes is not seen.
 # Quoting and heredocs are LEXED, not guessed, so a message or an embedded
 # python body naming either shape is not a finding. Double-quoted text stays
 # visible, because `"$(grep -c ...)"` is code.
@@ -650,6 +655,8 @@ COUNT = re.compile(r'(?<![\w/.-])(?:[ef]?grep|pgrep)((?:' + GAP +
                    r'[^\s|;&()]+)*?)' + GAP.replace('+', '*') +
                    r'\|\|' + GAP.replace('+', '*') + r'echo[ \t]+0\b')
 COUNTOPT = re.compile(r'^(?:--count|-[A-Za-z]*c[A-Za-z]*)$')
+TRAPQ = re.compile(r'(?<![\w.-])trap[ \t]+([\'"])')
+RMR = re.compile(r'\brm((?:[ \t]+-[A-Za-z-]+)+)([^;&|\n]*)')
 REDIR = re.compile(r'(?<![<0-9&>])<[ \t]*(?![<&(>])([^\s;&|()]+)[ \t]+'
                    r'2>[ \t]*/dev/null')
 
@@ -791,6 +798,19 @@ def wrappers(code):
     return out
 
 
+def deferred(body, dq):
+    """Whether a trap body removes recursively by a path it expands only
+    when the trap fires: any `$` in single quotes, `\\$` in double."""
+    for m in RMR.finditer(body):
+        opts = m.group(1).split()
+        if not any(o == '--recursive' or (not o.startswith('--') and
+                                          re.search('[rR]', o)) for o in opts):
+            continue
+        if ('\\$' if dq else '$') in m.group(2):
+            return True
+    return False
+
+
 def findings(path):
     txt = open(path, encoding='utf-8', errors='replace').read()
     code = mask(txt)
@@ -813,6 +833,13 @@ def findings(path):
     for m in REDIR.finditer(code):
         if txt[m.start(1):m.end(1)].strip('"\'') != '/dev/null':
             hit(m.start(), 'redirect-order')
+    for m in TRAPQ.finditer(code):
+        q, p = m.group(1), m.start(1)
+        end = (txt if q == "'" else code).find(q, p + 1)
+        line = lines[code.count('\n', 0, p)]
+        if end > p and not ALLOWTRAP.search(line) \
+                and deferred(txt[p + 1:end], q == '"'):
+            hit(p, 'trap-defer')
     return [s for _, s in sorted(out)]
 
 
@@ -1068,6 +1095,9 @@ EOF
 _uni() { UNISON=$UD unison "$L" "$R" "$@"; }
 _uni >/dev/null 2>&1 &
 _sp=$!
+trap 'rm -rf "$T"' EXIT INT TERM
+trap 'kill "$p" 2>/dev/null; rm -f -R $T/x' EXIT
+trap "rm -rf \"\$T\"" EXIT
 FIXTURE
 cat > "$SELF/trap.good.sh" <<'FIXTURE'   # conventions: allow trap
 #!/bin/sh
@@ -1098,15 +1128,22 @@ q=$!
 g() { sleep 9; }
 g &
 wait
+trap "rm -rf '$T'" EXIT
+trap 'rm -f "$T.log"' EXIT
+trap 'rm -rf /var/tmp/fixed' EXIT
+trap '_scratch_fire' EXIT
+echo "never: trap 'rm -rf \"\$T\"' EXIT"
+trap 'rm -rf "$T"' EXIT   # conventions: allow trap (fixture of a fixture)
 FIXTURE
 printf '%s\n' "$SELF/trap.bad.sh" > "$SELF/traplist.bad"
 printf '%s\n' "$SELF/trap.good.sh" > "$SELF/traplist.good"
-# COUNTED, not just non-empty: each of the eleven planted lines is its own
+# COUNTED, not just non-empty: each of the fourteen planted lines is its own
 # shape (option cluster, long option, double quotes, a quoted target, a heredoc
-# body a shell reads, escaped or not, a backgrounded wrapper), and one that
-# stopped matching would hide behind the other ten.
+# body a shell reads, escaped or not, a backgrounded wrapper, a deferred
+# removal three ways), and one that stopped matching would hide behind the
+# rest.
 t=$(d_shtrap "$SELF/traplist.bad" | grep -c . || :)
-[ "$t" = 11 ] || t=
+[ "$t" = 14 ] || t=
 prove 11-shtrap y "$t"
 prove 11-shtrap n "$(d_shtrap "$SELF/traplist.good")"
 
@@ -1357,8 +1394,8 @@ while IFS= read -r f; do
 done < "$FILES"
 
 # --- 11. NO QUIET SHELL TRAPS ------------------------------------------------
-# Three shapes that LOOK like error handling and do the opposite, each measured
-# in dash and found live across ~/src (2026-12-31: 17, 84 and 5 sites):
+# Four shapes that LOOK like error handling and do the opposite, each measured
+# in dash and found live across ~/src (2026-12-31: 17, 84, 5 and 22 sites):
 #   grep -c PAT F || echo 0   grep prints 0 AND exits 1 on no match, so the
 #                             fallback fires too and the value is "0\n0".
 #                             Use `|| :`, or `n=${n:-0}` for a missing file.
@@ -1368,6 +1405,9 @@ done < "$FILES"
 #   fn args & ... kill $!     in dash $! is the SUBSHELL running fn, so the
 #                             kill leaves fn's last command running. End fn
 #                             `${_bg:+exec} cmd`, call `( _bg=1; fn ) &`.
+#   trap 'rm -rf "$T"' EXIT   T is expanded when the trap FIRES. Bake the
+#                             literal in (`_C="'$T'"; trap "rm -rf $_C"
+#                             EXIT`), or use agent-tools' scratch_lib.
 # `</dev/null` always opens and is not a finding. A `sh -c "..."` string is
 # quoted text, not code. A heredoc body IS code unless its opening line feeds
 # another language; a fixture planting the traps on purpose marks its opening
