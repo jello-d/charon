@@ -123,12 +123,14 @@ deps_want() {
   fi
 }
 
-# deps_report <list file> [indent]: a check's deps section, in the fleet's
-# [OK]/[FAIL]/[WARN] form, each line prefixed by <indent>. A missing runtime
-# dep FAILs naming its package, a missing test dep WARNs, optional ones are
-# counted and never probed. Non-zero on a runtime miss or a malformed list.
+# deps_report <list file> [indent] [setup command]: a check's deps section,
+# in the fleet's [OK]/[FAIL]/[WARN] form, each line prefixed by <indent>. A
+# missing runtime dep FAILs naming its package, a missing test dep WARNs,
+# optional ones are counted and never probed. With a setup command, a miss
+# also names the remedy (`<cmd> deps install`). Non-zero on a runtime miss
+# or a malformed list.
 deps_report() {
-  _dr_i=${2:-}
+  _dr_i=${2:-}; _dr_cmd=${3:-}; _dr_miss=
   if ! _dr_l=$(deps_lines < "$1"); then
     echo "${_dr_i}[FAIL] ${1##*/} is malformed (above): nothing probed"
     return 1
@@ -147,15 +149,148 @@ deps_report() {
         "missing (install $(deps_tool_pkg "$_dr_k"))" ;;
     missing:runtime)
       echo "${_dr_i}[FAIL] missing runtime dep:" \
-        "$(deps_want "$_dr_k" "$_dr_a" "$_dr_p")"; _dr_rc=1 ;;
+        "$(deps_want "$_dr_k" "$_dr_a" "$_dr_p")"; _dr_rc=1
+      [ "$_dr_p" = - ] || _dr_miss="$_dr_miss runtime" ;;
     missing:*)
       echo "${_dr_i}[WARN] missing test dep:" \
-        "$(deps_want "$_dr_k" "$_dr_a" "$_dr_p")" ;;
+        "$(deps_want "$_dr_k" "$_dr_a" "$_dr_p")"
+      [ "$_dr_p" = - ] || _dr_miss="$_dr_miss test" ;;
     esac
   done <<DEPS_EOF
 $(printf '%s\n' "$_dr_l" | deps_scan)
 DEPS_EOF
   [ "$_dr_rc" != 0 ] || echo "${_dr_i}[OK]   $_dr_ok runtime and test deps" \
     "present; $_dr_opt optional not probed"
+  if [ -n "$_dr_cmd" ]; then
+    case $_dr_miss in
+    *runtime*) echo "${_dr_i}       run: $_dr_cmd deps install" \
+                 "(it needs root; sudo asks)" ;;
+    *test*) echo "${_dr_i}       for the tests: $_dr_cmd deps install test" ;;
+    esac
+  fi
   return "$_dr_rc"
+}
+
+# deps_note <list file> <kind> <arg>: what the list says about one dep: the
+# comment lines directly above it and its trailing comment, for a dep no
+# apt package provides (the list says where it comes from).
+deps_note() {
+  awk -v k="$2" -v a="$3" '
+    /^[[:space:]]*#/ { sub(/^[[:space:]]*#[[:space:]]?/, ""); c = c "  " $0 "\n"
+                       next }
+    NF == 0 { c = ""; next }
+    { t = ""; if (index($0, "#")) { t = substr($0, index($0, "#") + 1)
+        sub(/^[[:space:]]*/, "", t) }
+      split($0, f, /[[:space:]]+/)
+      if (f[2] == k && f[3] == a) {
+        printf "%s", c; if (t != "") print "  " t; exit }
+      c = "" }' "$1"
+}
+
+# deps_missing <list file> [scope...]: the deps of those scopes (default
+# runtime) that probe absent, one "<kind> <arg> <pkg>" per line; a dep whose
+# probe tool is missing is listed with the tool's package too. Optional
+# deps are probed here, since asking for them is asking. 1 on a bad list.
+deps_missing() {
+  _dm_f=$1; shift
+  _dm_sc=" ${*:-runtime} "
+  _dm_l=$(deps_lines < "$_dm_f") || return 1
+  printf '%s\n' "$_dm_l" | while read -r _dm_s _dm_k _dm_a _dm_p; do
+    case $_dm_sc in *" $_dm_s "*) ;; *) continue ;; esac
+    _dm_r=0; deps_probe "$_dm_k" "$_dm_a" </dev/null || _dm_r=$?
+    case $_dm_r in
+    0) ;;
+    3) echo "$_dm_k $_dm_a $(deps_tool_pkg "$_dm_k")"
+       echo "$_dm_k $_dm_a $_dm_p" ;;
+    *) echo "$_dm_k $_dm_a $_dm_p" ;;
+    esac
+  done
+}
+
+# deps_install <list file> [scope...]: install the missing deps of those
+# scopes (default runtime) with apt, saying first what is needed and that
+# it takes root; sudo and apt ask their own questions, so nothing else
+# does. A dep no apt package provides is named with what the list says
+# about it. 0 when every one probes present afterwards; 1 otherwise.
+deps_install() {
+  _di_f=$1; shift
+  _di_sc=${*:-runtime}
+  # shellcheck disable=SC2086  # scope words, split on purpose
+  if ! _di_m=$(deps_missing "$_di_f" $_di_sc); then
+    echo "deps: ${_di_f##*/} is malformed (above): nothing installed" >&2
+    return 1
+  fi
+  if [ -z "$_di_m" ]; then
+    echo "deps: every $_di_sc dep is present"; return 0
+  fi
+  _di_pk=$(printf '%s\n' "$_di_m" | awk '$3 != "-" { print $3 }' | sort -u \
+    | tr '\n' ' ')
+  _di_pk=${_di_pk% }
+  _di_rc=0
+  printf '%s\n' "$_di_m" | awk '$3 == "-"' | while read -r _di_k _di_a _; do
+    echo "deps: $_di_k $_di_a is needed and no apt package provides it:"
+    deps_note "$_di_f" "$_di_k" "$_di_a"
+  done
+  if printf '%s\n' "$_di_m" | awk '$3 == "-" { e = 1 } END { exit !e }'; then
+    _di_rc=1
+  fi
+  [ -n "$_di_pk" ] || return "$_di_rc"
+  echo "deps: missing $_di_sc deps need: $_di_pk"
+  if ! command -v apt-get > /dev/null 2>&1; then
+    echo "deps: no apt-get here: install those with this system's package" \
+      "manager" >&2
+    return 1
+  fi
+  if [ "$(id -u)" = 0 ]; then
+    echo "deps: installing: apt-get install $_di_pk"
+    # shellcheck disable=SC2086  # a package list, split on purpose
+    apt-get install $_di_pk || return 1
+  else
+    echo "deps: installing them needs root: sudo apt-get install $_di_pk" \
+      "(sudo asks for your password)"
+    # shellcheck disable=SC2086  # a package list, split on purpose
+    sudo apt-get install $_di_pk || return 1
+  fi
+  # shellcheck disable=SC2086  # scope words, split on purpose
+  _di_left=$(deps_missing "$_di_f" $_di_sc | awk '$3 != "-"') || :
+  if [ -n "$_di_left" ]; then
+    echo "deps: still missing after the install:" \
+      "$(printf '%s\n' "$_di_left" | awk '{ print $1, $2 }' | tr '\n' ';')" >&2
+    return 1
+  fi
+  return "$_di_rc"
+}
+
+# deps_ensure <list file> <setup command>: for `setup.sh install`, before it
+# does anything. Every runtime dep present: silent, 0. Missing ones an
+# integrator installs (DEPS_INTEGRATOR set, e.g. drydock) or that no apt
+# package provides: named on stderr, 0, since check FAILs them. Missing apt
+# packages: on a terminal, deps_install (sudo and apt ask); otherwise the
+# command to run, and 1, so a non-interactive install never passes broken.
+deps_ensure() {
+  _de_m=$(deps_missing "$1") || {
+    echo "deps: ${1##*/} is malformed (above)" >&2; return 1; }
+  [ -n "$_de_m" ] || return 0
+  _de_apt=$(printf '%s\n' "$_de_m" | awk '$3 != "-"')
+  if [ -z "$_de_apt" ] || [ -n "${DEPS_INTEGRATOR:-}" ]; then
+    printf '%s\n' "$_de_m" | while read -r _de_k _de_a _de_p; do
+      echo "deps: WARNING: missing runtime dep: $(deps_want "$_de_k" \
+        "$_de_a" "$_de_p")" >&2
+    done
+    return 0
+  fi
+  if [ -t 0 ] && [ -t 2 ]; then
+    # Its exit also counts the deps no apt package provides, which warn
+    # here: only an apt package still missing fails the install.
+    deps_install "$1" >&2 || :
+    _de_left=$(deps_missing "$1" | awk '$3 != "-" { print $3 }' | sort -u)
+    [ -z "$_de_left" ] && return 0
+    echo "deps: still missing: $(printf '%s' "$_de_left" | tr '\n' ' ')" >&2
+    return 1
+  fi
+  echo "deps: missing runtime deps:" \
+    "$(printf '%s\n' "$_de_apt" | awk '{ print $3 }' | sort -u \
+    | tr '\n' ' ' | sed 's/ $//')" >&2
+  echo "deps: run: $2 deps install (it needs root; sudo asks)" >&2
+  return 1
 }

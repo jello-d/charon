@@ -15,6 +15,9 @@
 #   ./setup.sh test        run the in-repo test suite (test/run)
 #   ./setup.sh version     the packaged version
 #   ./setup.sh deps        the system deps (share/deps), one per line
+#   ./setup.sh deps install [runtime|test|optional...]
+#                          install the missing ones (default runtime)
+#                          with sudo apt-get; `install` offers it
 #
 # POSIX sh, non-privileged. Honors PREFIX (default ~/.local) + XDG_* so a test
 # sandboxes it. The mount/sync systemd --user units are installed by the tools'
@@ -210,6 +213,9 @@ _retire_old_layout() {
 }
 
 do_install() {
+  # Deps first, before anything is placed: on a terminal the missing ones
+  # are installed (sudo asks); off one the command is named and this fails.
+  deps_ensure "$DEPS_LIST" "$0" || return 1
   # NOTHING IS CREATED BEFORE THE STAGE'S SHAPE GUARD HAS RUN. A `mkdir -p
   # "$_bin" "$_shr"` used to open this function, so a refused payload path
   # still left empty directories behind at whatever that path resolved to,
@@ -400,10 +406,25 @@ do_check() {
       bad "$_n on PATH is $_got, NOT the installed $_want (shadowed)"
     else ok "$_n present, and PATH resolves to this install"; fi; done
   check_payload
-  deps_report "$DEPS_LIST" '  ' || RC=1
+  deps_report "$DEPS_LIST" '  ' "$0" || RC=1
 }
 
 _U="usage: setup.sh [install|bootstrap|uninstall|check|test|version|deps]"
+# _deps_verb deps [install [scope...]]: the list, or installing from it
+# (deps_install: what is missing, that root is needed, then sudo apt-get).
+# Any other argument is refused with 1: 2 would read as "not adopted".
+_deps_verb() {
+  [ "$#" -gt 1 ] || { deps_lines < "$DEPS_LIST"; return; }
+  [ "$2" = install ] || {
+    echo "setup.sh: deps takes only 'install' ('$2'): one list" >&2; exit 1; }
+  shift 2
+  for _ds; do
+    case $_ds in runtime|test|optional) ;;
+      *) echo "setup.sh: deps install: no scope '$_ds'" >&2; exit 1 ;; esac
+  done
+  deps_install "$DEPS_LIST" "$@"
+}
+
 case "${1:-install}" in
   install)   do_install ;;
   bootstrap) do_bootstrap ;;
@@ -411,10 +432,7 @@ case "${1:-install}" in
   check)     do_check; exit "$RC" ;;
   test)      exec sh "$_root/test/run" ;;
   version)   echo "$PKG $VERSION ($(resolved_build))" ;;
-  deps)      [ "$#" -le 1 ] || {
-               echo "setup.sh: deps takes no option ('$2'): one list" >&2
-               exit 1; }
-             deps_lines < "$DEPS_LIST" ;;
+  deps)      _deps_verb "$@" ;;
   -h|--help|help) echo "$_U" ;;
   *) echo "setup.sh: unknown command '${1:-}'" >&2; echo "$_U" >&2; exit 2 ;;
 esac

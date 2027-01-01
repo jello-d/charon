@@ -11,4 +11,4 @@ test/run  agent-tools  lib/test/run
 test/scratch_lib  agent-tools  lib/test/scratch_lib
   sha256 b1af801528166ec63a5e36ea92c0c56ec444707579720e116be245a6e5de78ea
 lib/deps_lib  shared-notes  _deps_lib
-  sha256 0356422ef9754723542845a7cc0e01acabdbaff9d9e3b76b6269376fb221b87a
+  sha256 b059bb6e81a527c11fe36a2216253495701309923ff76daad6bb98cccdcc6d20

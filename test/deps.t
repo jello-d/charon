@@ -80,4 +80,43 @@ case $_o in *"does not declare it"*) ;;
   *) fail "dep_have accepted an undeclared dep: $_o" ;; esac
 unset CHARON_DEPS_LIST
 
+
+# --- deps install, and install's deps hook (deps_install, deps_ensure) ------
+# One runtime dep, a file a stub apt-get creates; sudo and apt only log.
+mkdir -p "$T/dstub"
+# shellcheck disable=SC2016  # stub bodies: they expand when the stub runs
+printf '%s\n' '#!/bin/sh' 'echo "apt-get $*" >> "$DLOG"' 'shift' \
+  'for p; do : > "$DHAVE-${p#pkg-}"; done' > "$T/dstub/apt-get"
+# shellcheck disable=SC2016  # stub bodies: they expand when the stub runs
+printf '%s\n' '#!/bin/sh' 'echo "sudo $*" >> "$DLOG"' 'exec "$@"' \
+  > "$T/dstub/sudo"
+chmod +x "$T/dstub/apt-get" "$T/dstub/sudo"
+DLOG=$T/dlog DHAVE=$T/dhave
+export DLOG DHAVE
+printf 'runtime file %s-a pkg-a\n' "$DHAVE" > "$T/dlist"
+di() {   # the setup.sh, the stubs first on PATH and the list a seam
+  ( PATH="$T/dstub:$PATH"; CHARON_DEPS_LIST="$T/dlist"
+    export PATH CHARON_DEPS_LIST
+    run "$@" )
+}
+_rc=0; di deps install bogus >/dev/null 2>&1 || _rc=$?
+[ "$_rc" = 1 ] || fail "deps install took a bad scope (exit $_rc)"
+rm -f "$DLOG" "$DHAVE-a"
+di deps install > "$T/di.out" 2>&1 \
+  || fail "deps install failed: $(cat "$T/di.out")"
+[ -e "$DHAVE-a" ] || fail "deps install did not install the missing dep"
+grep -qx 'sudo apt-get install pkg-a' "$DLOG" \
+  || fail "deps install was not one sudo apt-get: $(cat "$DLOG")"
+grep -q 'needs root' "$T/di.out" \
+  || fail "deps install did not say root is needed: $(cat "$T/di.out")"
+rm -f "$DLOG" "$DHAVE-a"
+_o=$(di install 2>&1) \
+  && fail "an install off a terminal with a dep missing passed: $_o"
+case $_o in *'deps install (it needs root'*) ;;
+  *) fail "the failed install did not name the command: $_o" ;; esac
+[ ! -e "$DLOG" ] || fail "an install off a terminal ran apt"
+_o=$(DEPS_INTEGRATOR=drydock di install 2>&1) \
+  || fail "under an integrator, a missing dep failed the install: $_o"
+case $_o in *'WARNING: missing runtime dep'*) ;;
+  *) fail "under an integrator, the miss was not named: $_o" ;; esac
 pass "verb, usage exit, check, clean-install verdict, skip helper"
