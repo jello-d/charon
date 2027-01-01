@@ -23,7 +23,7 @@
 . "$(dirname "$0")/harness_lib"
 harness_init sweep
 
-command -v unison >/dev/null 2>&1 || skip "unison not installed"
+dep_have cmd unison
 
 export CHARON_LIBEXEC=$HERE/libexec
 export HOME=$T

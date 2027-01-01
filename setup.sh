@@ -14,6 +14,7 @@
 #   ./setup.sh check       tools + deps present; [OK]/[FAIL] markers
 #   ./setup.sh test        run the in-repo test suite (test/run)
 #   ./setup.sh version     the packaged version
+#   ./setup.sh deps        the system deps (share/deps), one per line
 #
 # POSIX sh, non-privileged. Honors PREFIX (default ~/.local) + XDG_* so a test
 # sandboxes it. The mount/sync systemd --user units are installed by the tools'
@@ -104,10 +105,16 @@ _pay=$_shr/$PKG
 _oldlib=$PREFIX/libexec/$PKG
 _cfg=${XDG_CONFIG_HOME:-$HOME/.config}
 PROFILES_DIR=$_cfg/charon/profiles.d
-# External runtime deps: HARD (core) vs SOFT (a feature degrades).
-DEPS_HARD="rclone unison"
-DEPS_SOFT="fusermount3 systemctl"
 RC=0
+
+# --- deps: share/deps, probed through lib/deps_lib ------------------------
+# lib/deps_lib is the shared-notes canonical, vendored; the list is the only
+# copy of the names. deps_report renders it: a missing runtime dep FAILs,
+# a missing test dep WARNs, optional deps are counted, never probed.
+# shellcheck disable=SC1091 # tools.t lints files alone, without -x
+. "$_root/lib/deps_lib"
+# CHARON_DEPS_LIST is a TEST seam (test/deps.t feeds a list it can fail).
+DEPS_LIST=${CHARON_DEPS_LIST:-$_root/share/deps}
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   _G=$(printf '\033[32m'); _R=$(printf '\033[31m')
@@ -393,17 +400,10 @@ do_check() {
       bad "$_n on PATH is $_got, NOT the installed $_want (shadowed)"
     else ok "$_n present, and PATH resolves to this install"; fi; done
   check_payload
-  for _d in $DEPS_HARD; do
-    if command -v "$_d" >/dev/null 2>&1; then ok "dep $_d present"
-    else warn "dep $_d absent (core: mount/sync will not work)"; fi
-  done
-  for _d in $DEPS_SOFT; do
-    if command -v "$_d" >/dev/null 2>&1; then ok "dep $_d present"
-    else warn "dep $_d absent (a feature degrades)"; fi
-  done
+  deps_report "$DEPS_LIST" '  ' || RC=1
 }
 
-_U="usage: setup.sh [install|bootstrap|uninstall|check|test|version]"
+_U="usage: setup.sh [install|bootstrap|uninstall|check|test|version|deps]"
 case "${1:-install}" in
   install)   do_install ;;
   bootstrap) do_bootstrap ;;
@@ -411,6 +411,10 @@ case "${1:-install}" in
   check)     do_check; exit "$RC" ;;
   test)      exec sh "$_root/test/run" ;;
   version)   echo "$PKG $VERSION ($(resolved_build))" ;;
+  deps)      [ "$#" -le 1 ] || {
+               echo "setup.sh: deps takes no option ('$2'): one list" >&2
+               exit 1; }
+             deps_lines < "$DEPS_LIST" ;;
   -h|--help|help) echo "$_U" ;;
   *) echo "setup.sh: unknown command '${1:-}'" >&2; echo "$_U" >&2; exit 2 ;;
 esac

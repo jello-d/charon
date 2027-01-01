@@ -15,10 +15,9 @@
 . "$(dirname "$0")/harness_lib"
 harness_init byo-mount
 
-command -v rclone >/dev/null 2>&1 || skip "rclone not installed"
-command -v fusermount3 >/dev/null 2>&1 \
-  || command -v fusermount >/dev/null 2>&1 \
-  || skip "no fusermount; cannot make a user-space mount"
+dep_have cmd rclone
+# fuse 2's fusermount serves as well; only fuse3's is declared
+command -v fusermount >/dev/null 2>&1 || dep_have cmd fusermount3
 
 MNT=$T/mnt
 _umount() {

@@ -21,7 +21,7 @@
 harness_init freshness
 
 for _need in rclone fusermount3 pgrep; do
-  command -v "$_need" >/dev/null 2>&1 || skip "$_need not available"
+  dep_have cmd "$_need"
 done
 [ -w /dev/fuse ] || skip "/dev/fuse is not usable here"
 

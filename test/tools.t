@@ -25,7 +25,7 @@ done
 # or `A && B || C` not being if-then-else. shellcheck found a real one here: an
 # empty MOUNT would have turned a cleanup into `rm -rf "/.charon-probe"`.
 # Skipped rather than failed when absent, so the suite still runs anywhere.
-if command -v shellcheck >/dev/null 2>&1; then
+if dep_part cmd shellcheck "its shellcheck part"; then
   _sc=$(shellcheck -s sh -f gcc "$HERE"/bin/* "$HERE"/libexec/* \
           "$HERE/setup.sh" 2>/dev/null) || :
   [ -z "$_sc" ] || fail "shellcheck findings:

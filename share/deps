@@ -1,0 +1,36 @@
+# share/deps - charon's system deps, its ONLY list. `sh setup.sh deps`
+# prints it, `sh setup.sh check` probes it, and the tests read it (harness
+# `dep_have`), never a copy of the names. Grammar and rules: shared-notes
+# _install-placement.md, "setup.sh deps".
+#
+#   <scope> <kind> <arg> <pkg>      pkg `-`: no apt package provides it
+
+# --- runtime ---------------------------------------------------------------
+# rclone reaches every remote. Upstream's .deb, not Ubuntu's older package:
+# `charon-mount install` fetches it when absent (RCLONE_DEB_URL)
+runtime cmd rclone  -
+# the sync engine; peers must run the same unison, so it is the distro's
+runtime cmd unison  unison
+# charon-source audits a remote's listing with python3
+runtime cmd python3 python3
+# a profile's passes are serialised with flock
+runtime cmd flock   util-linux
+
+# --- optional --------------------------------------------------------------
+# a FUSE mount source (a bring-your-own mount needs none)
+optional cmd fusermount3 fuse3
+# ensure_rclone downloads upstream's .deb with curl
+optional cmd curl curl
+# a remote's rclone stanza can be copied from a peer over ssh
+optional cmd ssh  openssh-client
+# `version` names the build from a git checkout
+optional cmd git  git
+
+# --- test ------------------------------------------------------------------
+test cmd unison      unison
+test cmd rclone      -
+test cmd fusermount3 fuse3
+test cmd python3     python3
+test cmd pgrep       procps
+# tools.t runs shellcheck over every shipped script
+test cmd shellcheck  shellcheck

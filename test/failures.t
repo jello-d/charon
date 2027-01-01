@@ -433,10 +433,7 @@ CHECK_DRIFT=; CHECK_FAULT=
 # Everything from here needs REAL unison, and that includes the unit-level
 # parts below, which is worth saying plainly: a box without unison exercises
 # only parts 1-5, and the message says so rather than reporting a full pass.
-command -v unison >/dev/null 2>&1 || {
-  pass "parse, gate, SINCE, report only (no unison: parts 6-12 skipped)"
-  exit 0
-}
+dep_have cmd unison "parse, gate, SINCE, report only (parts 6-12 skipped)"
 for s in systemctl systemd-run mountpoint; do
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/$s"; chmod +x "$T/bin/$s"
 done
@@ -546,10 +543,8 @@ sweep_path_crumbs "$T/mnt" "$T/cch" 'nope/gone.txt' \
 # END TO END: a path fails, strands a crumb, then settles, and the crumb goes
 # on the very next pass, with no age gate involved, because settling is proof
 # rather than a guess.
-command -v unison >/dev/null 2>&1 || {
-  pass "parse, gate, SINCE, report, settle diff and surgical removal"
-  exit 0
-}
+dep_have cmd unison \
+  "parse, gate, SINCE, report, settle diff and surgical removal"
 _c() {
   PATH="$T/bin:/usr/bin:/bin" CHARON_CONFIG=$CFG CHARON_TRAITS_DIR=$T/st \
     CHARON_STATE=$T/state UNISON_DIR=$T/uni XDG_CONFIG_HOME=$T/xdg \

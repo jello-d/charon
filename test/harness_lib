@@ -99,3 +99,27 @@ fake_mounted() {   # <path>...
   done
   CHARON_MOUNTINFO=$T/mountinfo; export CHARON_MOUNTINFO
 }
+
+# dep_part <kind> <arg> <part>: 0 when share/deps' dep is present. Otherwise
+# says the part is skipped, naming what to install FROM THE LIST (never a
+# second copy of the names), and returns 1. A dep the list does not declare
+# is a test bug: fail.
+dep_part() {
+  . "$HERE/lib/deps_lib"
+  deps_probe "$1" "$2" && return 0
+  _dh_p=$(deps_lines < "${CHARON_DEPS_LIST:-$HERE/share/deps}" \
+    | awk -v k="$1" -v a="$2" '$2 == k && $3 == a { print $4; exit }')
+  [ -n "$_dh_p" ] || fail "dep_part $1 $2: share/deps does not declare it"
+  DEP_WANT=$(deps_want "$1" "$2" "$_dh_p")
+  printf 'SKIPPED %s, %s: needs %s\n' "$TEST_NAME" "$3" "$DEP_WANT"
+  return 1
+}
+
+# dep_have <kind> <arg> [pass-message]: returns 0 when the dep is present.
+# Otherwise ENDS the test: a skip, or with a pass-message, a pass that says
+# which parts ran; either names what to install, as dep_part does.
+dep_have() {
+  dep_part "$1" "$2" "the rest" > /dev/null && return 0
+  [ -z "${3:-}" ] || { pass "$3; needs $DEP_WANT"; exit 0; }
+  skip "needs $DEP_WANT"
+}
