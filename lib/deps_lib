@@ -5,13 +5,16 @@
 # POSIX sh, sourced, no state beyond DEPS_TOOL. The contract is shared-notes
 # _install-placement.md, "setup.sh deps": four fields, a CLOSED vocabulary,
 # and the probe (kind and arg) is the truth; the package name is only what
-# to install, `-` when no apt package provides it.
+# to install on Debian/Ubuntu, `-` when no apt package provides it. On
+# Fedora/RHEL (dnf) and Arch (pacman) deps_install finds the package from
+# the probe itself; a trailing `dnf:<pkg>` or `pacman:<pkg>` field
+# overrides that (`-`: none there). DEPS_OS_RELEASE is a seam (os-release).
 
 # deps_lines: the list on stdin, validated, one dep per line as
-# "<scope> <kind> <arg> <pkg>", comments (whole or trailing) and blank lines
-# gone. A bad line is named on stderr and returns 1, never 2: a consumer
-# reads exit 2 from `setup.sh deps` as "not adopted". Lines before the bad
-# one are already printed, so use the output only on 0.
+# "<scope> <kind> <arg> <pkg>", comments (whole or trailing), overrides and
+# blank lines gone. A bad line is named on stderr and returns 1, never 2: a
+# consumer reads exit 2 from `setup.sh deps` as "not adopted". Lines before
+# the bad one are already printed, so use the output only on 0.
 deps_lines() {
   _dl_n=0
   while IFS= read -r _dl || [ -n "$_dl" ]; do
@@ -22,7 +25,7 @@ deps_lines() {
     set -- $_dl
     set +f
     [ $# = 0 ] && continue
-    if [ $# != 4 ]; then
+    if [ $# -lt 4 ]; then
       echo "deps:$_dl_n: want 4 fields, got $#" >&2; return 1
     fi
     case $1 in
@@ -37,7 +40,15 @@ deps_lines() {
         esac ;;
     *) echo "deps:$_dl_n: unknown kind '$2'" >&2; return 1 ;;
     esac
-    printf '%s %s %s %s\n' "$1" "$2" "$3" "$4"
+    _dl_d="$1 $2 $3 $4"; shift 4
+    for _dl_o; do
+      case $_dl_o in
+      dnf:?*|pacman:?*) ;;
+      *) echo "deps:$_dl_n: '$_dl_o' is not a dnf:<pkg> or pacman:<pkg>" \
+           "field" >&2; return 1 ;;
+      esac
+    done
+    printf '%s\n' "$_dl_d"
   done
 }
 
@@ -91,6 +102,55 @@ deps_tool_pkg() {
   esac
 }
 
+# deps_tool_dep <kind>: the kind's probe tools as deps, "<kind> <arg>
+# <pkg>" per line, so any family's resolver can find them.
+deps_tool_dep() {
+  case $1 in
+  py) echo "cmd python3 python3" ;;
+  gi) echo "cmd python3 python3"; echo "py gi python3-gi" ;;
+  gst) echo "cmd gst-inspect-1.0 gstreamer1.0-tools" ;;
+  esac
+}
+
+# deps_os <key>: an os-release value, unquoted; empty when absent.
+deps_os() {
+  if [ -n "${DEPS_OS_RELEASE:-}" ]; then _do_f=$DEPS_OS_RELEASE
+  elif [ -r /etc/os-release ]; then _do_f=/etc/os-release
+  else _do_f=/usr/lib/os-release
+  fi
+  [ -r "$_do_f" ] || return 0
+  sed -n "s/^$1=//p" "$_do_f" \
+    | sed -n "1{s/^\"\\(.*\\)\"\$/\\1/;s/^'\\(.*\\)'\$/\\1/;p;}"
+}
+
+# deps_family: the package manager deps_install drives here, from
+# os-release's ID and ID_LIKE: apt, dnf or pacman; nothing when this system
+# is none of those families or its manager is not on PATH.
+deps_family() {
+  for _df_w in $(deps_os ID) $(deps_os ID_LIKE); do
+    case $_df_w in
+    debian|ubuntu) _df_m=apt; _df_c=apt-get ;;
+    fedora|rhel|centos) _df_m=dnf; _df_c=dnf ;;
+    arch) _df_m=pacman; _df_c=pacman ;;
+    *) continue ;;
+    esac
+    command -v "$_df_c" > /dev/null 2>&1 && echo "$_df_m"
+    return 0
+  done
+}
+
+# deps_what <kind> <arg>: a dep in words no distro owns.
+deps_what() {
+  case $1 in
+  cmd) echo "the command $2" ;;
+  file) echo "the file $2" ;;
+  py) echo "the Python module $2" ;;
+  gi) echo "the GObject typelib $2" ;;
+  gst) echo "the GStreamer element $2" ;;
+  *) echo "$1 $2" ;;
+  esac
+}
+
 # deps_scan: a VALIDATED list (deps_lines' output) on stdin; per dep, its
 # state then the dep: "<state> <scope> <kind> <arg> <pkg>", state one of
 #   ok        probed present
@@ -114,12 +174,29 @@ deps_scan() {
   done
 }
 
-# deps_want <kind> <arg> <pkg>: what to do about a missing one, in words.
+# deps_want <kind> <arg> <pkg>: what to do about a missing one, in words:
+# the apt package on Debian/Ubuntu, elsewhere the dep with Debian's name as
+# a hint (`deps install` finds this system's).
 deps_want() {
-  if [ "$3" = - ]; then
-    echo "$1 $2 (not an apt package: see share/deps)"
+  if [ "$(deps_family)" = apt ]; then
+    if [ "$3" = - ]; then
+      echo "$1 $2 (not an apt package: see share/deps)"
+    else
+      echo "$1 $2 (install $3)"
+    fi
+  elif [ "$3" = - ]; then
+    echo "$(deps_what "$1" "$2") (see share/deps)"
   else
-    echo "$1 $2 (install $3)"
+    echo "$(deps_what "$1" "$2") (Debian/Ubuntu: $3)"
+  fi
+}
+
+# _deps_tool_hint <kind>: the package note for a missing probe tool.
+_deps_tool_hint() {
+  if [ "$(deps_family)" = apt ]; then
+    echo "(install $(deps_tool_pkg "$1"))"
+  else
+    echo "(Debian/Ubuntu: $(deps_tool_pkg "$1"))"
   fi
 }
 
@@ -143,10 +220,12 @@ deps_report() {
     ok:*) _dr_ok=$((_dr_ok + 1)) ;;
     tool:runtime)
       echo "${_dr_i}[FAIL] cannot probe $_dr_k $_dr_a: its tool is missing" \
-        "(install $(deps_tool_pkg "$_dr_k"))"; _dr_rc=1 ;;
+        "$(_deps_tool_hint "$_dr_k")"; _dr_rc=1
+      _dr_miss="$_dr_miss runtime" ;;
     tool:*)
       echo "${_dr_i}[WARN] cannot probe test dep $_dr_k $_dr_a: its tool is" \
-        "missing (install $(deps_tool_pkg "$_dr_k"))" ;;
+        "missing $(_deps_tool_hint "$_dr_k")"
+      _dr_miss="$_dr_miss test" ;;
     missing:runtime)
       echo "${_dr_i}[FAIL] missing runtime dep:" \
         "$(deps_want "$_dr_k" "$_dr_a" "$_dr_p")"; _dr_rc=1
@@ -187,10 +266,22 @@ deps_note() {
       c = "" }' "$1"
 }
 
+# deps_override <list file> <kind> <arg> <mgr>: the list's `<mgr>:<pkg>`
+# field for that dep, the package alone; nothing when it has none.
+deps_override() {
+  awk -v k="$2" -v a="$3" -v m="$4:" '
+    { sub(/#.*/, "") }
+    NF < 5 || $2 != k || $3 != a { next }
+    { for (i = 5; i <= NF; i++)
+        if (index($i, m) == 1) { print substr($i, length(m) + 1); exit } }
+  ' "$1"
+}
+
 # deps_missing <list file> [scope...]: the deps of those scopes (default
 # runtime) that probe absent, one "<kind> <arg> <pkg>" per line; a dep whose
-# probe tool is missing is listed with the tool's package too. Optional
-# deps are probed here, since asking for them is asking. 1 on a bad list.
+# probe tool is missing is listed after the tools it lacks (deps_tool_dep).
+# Optional deps are probed here, since asking for them is asking. 1 on a
+# bad list.
 deps_missing() {
   _dm_f=$1; shift
   _dm_sc=" ${*:-runtime} "
@@ -200,18 +291,177 @@ deps_missing() {
     _dm_r=0; deps_probe "$_dm_k" "$_dm_a" </dev/null || _dm_r=$?
     case $_dm_r in
     0) ;;
-    3) echo "$_dm_k $_dm_a $(deps_tool_pkg "$_dm_k")"
+    3) deps_tool_dep "$_dm_k" | while read -r _dm_tk _dm_ta _dm_tp; do
+         deps_probe "$_dm_tk" "$_dm_ta" </dev/null \
+           || echo "$_dm_tk $_dm_ta $_dm_tp"
+       done
        echo "$_dm_k $_dm_a $_dm_p" ;;
     *) echo "$_dm_k $_dm_a $_dm_p" ;;
+    esac
+  done | awk '!s[$0]++'
+}
+
+# _deps_py_dirs: the system Python's module directories under /usr/lib*
+# (site-packages and the standard library), one per line; 1 without
+# python3 (a dnf path must be exact: a glob there matches every Python's
+# copy, and dnf may pick a package that bundles one).
+_deps_py_dirs() {
+  command -v python3 > /dev/null 2>&1 || return 1
+  python3 -I -c 'import sys
+for p in sys.path:
+    if p.startswith("/usr/lib") and not p.endswith(".zip"):
+        print(p)'
+}
+
+# _deps_dnf_specs <kind> <arg>: what dnf may install for the dep, one spec
+# per line, best first; 1 when it cannot say yet (a Python dep before
+# python3 is here).
+_deps_dnf_specs() {
+  case $1 in
+  cmd) printf '%s\n' "/usr/bin/$2" "/usr/sbin/$2" ;;
+  file) printf '%s\n' "$2" ;;
+  py) _dd_d=$(_deps_py_dirs) || return 1
+      _dd_m=$(printf '%s' "$2" | tr . /)
+      for _dd_p in $_dd_d; do
+        printf '%s\n' "$_dd_p/$_dd_m/__init__.py" "$_dd_p/$_dd_m.py" \
+          "$_dd_p/$_dd_m.*.so"
+      done ;;
+  gi) printf '%s\n' "/usr/lib64/girepository-1.0/$2.typelib" \
+        "/usr/lib/girepository-1.0/$2.typelib" ;;
+  gst) printf '%s\n' "gstreamer1(element-$2)()(64bit)" \
+         "gstreamer1(element-$2)" ;;
+  esac
+}
+
+# _deps_pacman_res <kind> <arg>: `pacman -Fx` regexes for the dep, one per
+# line; none for a GStreamer element (no file names it: override it).
+_deps_pacman_res() {
+  _dpr_e=$(printf '%s' "$2" | sed 's/[].[^$\\*+?(){}|]/\\&/g')
+  case $1 in
+  cmd) printf '%s\n' "^usr/bin/$_dpr_e\$" ;;
+  file) printf '%s\n' "^${_dpr_e#/}\$" ;;
+  py) _dpr_m=$(printf '%s' "$2" | tr . / | sed 's/[].[^$\\*+?(){}|]/\\&/g')
+      _dpr_t='(/__init__\.py|\.py|\.[^/]*\.so)$'
+      printf '%s\n' "^usr/lib/python3[^/]*/site-packages/$_dpr_m$_dpr_t" \
+        "^usr/lib/python3[^/]*/$_dpr_m$_dpr_t" ;;
+  gi) printf '%s\n' "^usr/lib/girepository-1\\.0/$_dpr_e\\.typelib\$" ;;
+  esac
+}
+
+# deps_resolve <mgr> <kind> <arg> <pkg> [override]: what <mgr> installs for
+# the dep, "<install word> [package name...]" (dnf installs by path or
+# provide and lets dnf choose among providers; the names are for saying).
+# 0 found, 1 none here, 2 not yet (deferred: python3 first).
+deps_resolve() {
+  if [ -n "${5:-}" ]; then
+    [ "$5" != - ] || return 1
+    echo "$5"; return 0
+  fi
+  case $1 in
+  apt) [ "$4" != - ] || return 1; echo "$4" ;;
+  dnf)
+    _drs_c=$(_deps_dnf_specs "$2" "$3") || return 2
+    set -f
+    for _drs_s in $_drs_c; do
+      _drs_n=$(dnf -q repoquery --whatprovides "$_drs_s" --qf '%{name}\n' \
+        </dev/null 2>/dev/null | awk 'NF && !s[$1]++ { printf " %s", $1 }')
+      if [ -n "$_drs_n" ]; then
+        set +f; echo "$_drs_s$_drs_n"; return 0
+      fi
+    done
+    set +f; return 1 ;;
+  pacman)
+    _drs_c=$(_deps_pacman_res "$2" "$3")
+    set -f
+    for _drs_s in $_drs_c; do
+      # The files database lists "repo/name"; among several, the one named
+      # like Debian's package or the probe wins (vim over gvim), else the
+      # first.
+      _drs_n=$(pacman -Fqx "$_drs_s" </dev/null 2>/dev/null | awk -v p="$4" \
+        -v b="${3##*/}" '{ sub(/.*\//, "") } NF && !f { f = $0 }
+        $0 == p || $0 == b { w = $0; exit } END { print (w != "" ? w : f) }')
+      if [ -n "$_drs_n" ]; then
+        set +f; echo "$_drs_n"; return 0
+      fi
+    done
+    set +f; return 1 ;;
+  *) return 1 ;;
+  esac
+}
+
+# _deps_root <command...>: run it as root (sudo unless already root).
+_deps_root() {
+  if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# _deps_unknown <missing>: on a system deps_install does not drive, what it
+# needs in words (no distro's names), for this system's manager.
+_deps_unknown() {
+  _du_n=$(deps_os PRETTY_NAME)
+  echo "deps: this system (${_du_n:-no os-release}) is not one deps install" \
+    "drives (Debian/Ubuntu, Fedora/RHEL, Arch): install these with its" \
+    "package manager:" >&2
+  printf '%s\n' "$1" | while read -r _du_k _du_a _du_p; do
+    echo "deps:   $(deps_want "$_du_k" "$_du_a" "$_du_p")" >&2
+  done
+}
+
+# _deps_plan <list file> <mgr> <missing>: resolve each missing dep. Prints
+# "I <word>" per install word, "N <kind> <arg> <pkg>" for one none here
+# provides, "D <kind> <arg> <pkg>" for one deferred, "S <say>" for the
+# words.
+_deps_plan() {
+  printf '%s\n' "$3" | while read -r _dp_k _dp_a _dp_p; do
+    [ -n "$_dp_k" ] || continue
+    _dp_o=$(deps_override "$1" "$_dp_k" "$_dp_a" "$2")
+    _dp_r=0; _dp_w=$(deps_resolve "$2" "$_dp_k" "$_dp_a" "$_dp_p" \
+      "$_dp_o") || _dp_r=$?
+    case $_dp_r in
+    0) echo "I ${_dp_w%% *}"
+       [ "$2" = apt ] || echo "S $(deps_what "$_dp_k" "$_dp_a"):" \
+         "${_dp_w#* }" ;;
+    2) echo "D $_dp_k $_dp_a $_dp_p" ;;
+    *) echo "N $_dp_k $_dp_a $_dp_p" ;;
     esac
   done
 }
 
+# _deps_none <list file> <mgr> <plan>: say each dep nothing here provides;
+# 0 when there was none.
+_deps_none() {
+  _dn_rc=0
+  while read -r _dn_t _dn_k _dn_a _dn_p; do
+    [ "$_dn_t" = N ] || continue
+    _dn_rc=1
+    if [ "$_dn_p" = - ]; then
+      if [ "$2" = apt ]; then
+        echo "deps: $_dn_k $_dn_a is needed and no apt package provides it:"
+      else
+        echo "deps: $(deps_what "$_dn_k" "$_dn_a") is needed and no $2" \
+          "package provides it:"
+      fi
+      deps_note "$1" "$_dn_k" "$_dn_a"
+    else
+      echo "deps: no $2 package provides $(deps_what "$_dn_k" "$_dn_a")" \
+        "(Debian/Ubuntu: $_dn_p; the list's $2:<pkg> field names one)"
+    fi
+  done <<DEPS_NONE
+$3
+DEPS_NONE
+  if [ "$_dn_rc" = 1 ] && [ "$2" = dnf ] && [ "$(deps_os ID)" != fedora ]
+  then
+    echo "deps: RHEL and its rebuilds carry much of the desktop in EPEL:" \
+      "sudo dnf install epel-release, then run this again"
+  fi
+  return "$_dn_rc"
+}
+
 # deps_install <list file> [scope...]: install the missing deps of those
-# scopes (default runtime) with apt, saying first what is needed and that
-# it takes root; sudo and apt ask their own questions, so nothing else
-# does. A dep no apt package provides is named with what the list says
-# about it. 0 when every one probes present afterwards; 1 otherwise.
+# scopes (default runtime) with this system's manager (deps_family), saying
+# first what is needed and that it takes root; sudo and the manager ask
+# their own questions, so nothing else does. A dep none provides here is
+# named with what the list says about it. 0 when every one probes present
+# afterwards; 1 otherwise.
 deps_install() {
   _di_f=$1; shift
   _di_sc=${*:-runtime}
@@ -223,37 +473,57 @@ deps_install() {
   if [ -z "$_di_m" ]; then
     echo "deps: every $_di_sc dep is present"; return 0
   fi
-  _di_pk=$(printf '%s\n' "$_di_m" | awk '$3 != "-" { print $3 }' | sort -u \
-    | tr '\n' ' ')
-  _di_pk=${_di_pk% }
-  _di_rc=0
-  printf '%s\n' "$_di_m" | awk '$3 == "-"' | while read -r _di_k _di_a _; do
-    echo "deps: $_di_k $_di_a is needed and no apt package provides it:"
-    deps_note "$_di_f" "$_di_k" "$_di_a"
+  _di_mgr=$(deps_family)
+  if [ -z "$_di_mgr" ]; then
+    _deps_unknown "$_di_m"; return 1
+  fi
+  case $_di_mgr in
+  apt) set -- apt-get install ;;
+  dnf) set -- dnf install ;;
+  pacman) set -- pacman -S --needed
+    if ! pacman -Fl pacman > /dev/null 2>&1; then
+      echo "deps: pacman's file database maps a dep to its package and is" \
+        "not fetched; that needs root: sudo pacman -Fy"
+      _deps_root pacman -Fy || return 1
+    fi ;;
+  esac
+  _di_rc=0; _di_round=0; _di_tried=
+  while :; do
+    _di_round=$((_di_round + 1))
+    _di_pl=$(_deps_plan "$_di_f" "$_di_mgr" "$_di_m")
+    _deps_none "$_di_f" "$_di_mgr" "$_di_pl" || _di_rc=1
+    printf '%s\n' "$_di_pl" | sed -n 's/^S /deps: /p'
+    _di_pk=$(printf '%s\n' "$_di_pl" | awk '$1 == "I" && !s[$2]++ {
+      printf "%s%s", (n++ ? " " : ""), $2 }')
+    _di_tried="$_di_tried$(printf '%s\n' "$_di_pl" \
+      | awk '$1 == "I" { printf " %s", $2 }')"
+    if [ -n "$_di_pk" ]; then
+      echo "deps: missing $_di_sc deps need: $_di_pk"
+      if [ "$(id -u)" = 0 ]; then
+        echo "deps: installing: $* $_di_pk"
+      else
+        echo "deps: installing them needs root: sudo $* $_di_pk" \
+          "(sudo asks for your password)"
+      fi
+      set -f
+      # shellcheck disable=SC2086  # a package list, split on purpose
+      _deps_root "$@" $_di_pk || { set +f; return 1; }
+      set +f
+    fi
+    # A dep deferred for python3: planned again once, after python3.
+    _di_m=$(printf '%s\n' "$_di_pl" | sed -n 's/^D //p')
+    [ -n "$_di_m" ] || break
+    if [ "$_di_round" = 2 ] || [ -z "$_di_pk" ]; then
+      printf '%s\n' "$_di_m" | while read -r _di_k _di_a _; do
+        echo "deps: $(deps_what "$_di_k" "$_di_a") is found by python3's" \
+          "paths, and python3 is still missing"
+      done
+      _di_rc=1; break
+    fi
   done
-  if printf '%s\n' "$_di_m" | awk '$3 == "-" { e = 1 } END { exit !e }'; then
-    _di_rc=1
-  fi
-  [ -n "$_di_pk" ] || return "$_di_rc"
-  echo "deps: missing $_di_sc deps need: $_di_pk"
-  if ! command -v apt-get > /dev/null 2>&1; then
-    echo "deps: no apt-get here: install those with this system's package" \
-      "manager" >&2
-    return 1
-  fi
-  if [ "$(id -u)" = 0 ]; then
-    echo "deps: installing: apt-get install $_di_pk"
-    # shellcheck disable=SC2086  # a package list, split on purpose
-    apt-get install $_di_pk || return 1
-  else
-    echo "deps: installing them needs root: sudo apt-get install $_di_pk" \
-      "(sudo asks for your password)"
-    # shellcheck disable=SC2086  # a package list, split on purpose
-    sudo apt-get install $_di_pk || return 1
-  fi
   # shellcheck disable=SC2086  # scope words, split on purpose
   _di_left=$(deps_missing "$_di_f" $_di_sc | awk '$3 != "-"') || :
-  if [ -n "$_di_left" ]; then
+  if [ -n "$_di_left" ] && [ -n "$_di_tried" ]; then
     echo "deps: still missing after the install:" \
       "$(printf '%s\n' "$_di_left" | awk '{ print $1, $2 }' | tr '\n' ';')" >&2
     return 1
@@ -264,9 +534,10 @@ deps_install() {
 # deps_ensure <list file> <setup command>: for `setup.sh install`, before it
 # does anything. Every runtime dep present: silent, 0. Missing ones an
 # integrator installs (DEPS_INTEGRATOR set, e.g. drydock) or that no apt
-# package provides: named on stderr, 0, since check FAILs them. Missing apt
-# packages: on a terminal, deps_install (sudo and apt ask); otherwise the
-# command to run, and 1, so a non-interactive install never passes broken.
+# package provides: named on stderr, 0, since check FAILs them. Missing
+# packaged ones: on a terminal, deps_install (sudo and the manager ask);
+# otherwise the command to run, and 1, so a non-interactive install never
+# passes broken.
 deps_ensure() {
   _de_m=$(deps_missing "$1") || {
     echo "deps: ${1##*/} is malformed (above)" >&2; return 1; }
@@ -280,17 +551,24 @@ deps_ensure() {
     return 0
   fi
   if [ -t 0 ] && [ -t 2 ]; then
-    # Its exit also counts the deps no apt package provides, which warn
-    # here: only an apt package still missing fails the install.
+    # Its exit also counts the deps no package provides, which warn here:
+    # only a packaged dep still missing fails the install.
     deps_install "$1" >&2 || :
-    _de_left=$(deps_missing "$1" | awk '$3 != "-" { print $3 }' | sort -u)
+    _de_left=$(deps_missing "$1" | awk '$3 != "-" { print $1 ":" $2 }' \
+      | sort -u)
     [ -z "$_de_left" ] && return 0
     echo "deps: still missing: $(printf '%s' "$_de_left" | tr '\n' ' ')" >&2
     return 1
   fi
-  echo "deps: missing runtime deps:" \
-    "$(printf '%s\n' "$_de_apt" | awk '{ print $3 }' | sort -u \
-    | tr '\n' ' ' | sed 's/ $//')" >&2
+  if [ "$(deps_family)" = apt ]; then
+    echo "deps: missing runtime deps:" \
+      "$(printf '%s\n' "$_de_apt" | awk '{ print $3 }' | sort -u \
+      | tr '\n' ' ' | sed 's/ $//')" >&2
+  else
+    echo "deps: missing runtime deps:" \
+      "$(printf '%s\n' "$_de_apt" | awk '{ print $1 ":" $2 }' | sort -u \
+      | tr '\n' ' ' | sed 's/ $//')" >&2
+  fi
   echo "deps: run: $2 deps install (it needs root; sudo asks)" >&2
   return 1
 }
