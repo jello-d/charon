@@ -21,7 +21,8 @@
 #   $HOME tmpfs      no ~/.local, config or state
 #   / read-only      a write that escapes the scratch dirs fails, loudly
 #   env CLEARED      only PATH HOME USER LOGNAME LANG LC_* TERM TZ SHELL
-#                    pass, plus what test/jail.conf keeps by name
+#                    and TEST_JOBS_MAX (a caller's cap on test/run's
+#                    lanes) pass, plus what test/jail.conf keeps by name
 #
 # The repo (the nearest directory above this file holding .git) is bound
 # back in read-only; /tmp and /var/tmp are private and writable.
@@ -155,7 +156,7 @@ _dev() {   # <dev|dev-try> <node>: one device node, never a card
 # _env: --setenv words for every name that passes, from the live env.
 _env() {
   _e=
-  for _v in PATH HOME USER LOGNAME LANG TERM TZ SHELL $_KEEP \
+  for _v in PATH HOME USER LOGNAME LANG TERM TZ SHELL TEST_JOBS_MAX $_KEEP \
             $(env | sed -n 's/^\(LC_[A-Z_]*\)=.*/\1/p'); do
     _set='' _val=''
     eval "_set=\${$_v+y}"

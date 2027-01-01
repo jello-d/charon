@@ -35,17 +35,24 @@
 # where the investigation starts, and on a box someone else owns it is all
 # there is.
 #
-#     sh test/run [-j N] [-t] [NAME...]
+#     sh test/run [-j N|auto] [-t] [NAME...]
 #
-# -j N lanes (default 1, or `jobs` in run.conf); -t times each test; a NAME
-# runs only the tests whose name contains it, and a NAME matching nothing is
-# an error, never an empty green run. Exit: 0 all passed, 1 any failed or no
-# test ran, 2 usage or a bad run.conf.
+# -j N lanes (default 1, or `jobs` in run.conf); `auto` is one per core this
+# run may use (nproc, then any cgroup CPU quota). -t times each test; a NAME
+# runs only the tests whose name contains it, read literally (never a glob),
+# and a NAME matching nothing is an error, never an empty green run. Exit: 0
+# all passed, 1 any failed or no test ran, 2 usage or a bad run.conf.
+#
+# LANES claim tests in order (a `set -C` file each, so no lock and no
+# xargs), and the output STREAMS in order either way: each test's as soon as
+# every test before it has finished. The report is the same at any -j.
 #
 # test/run.conf, one directive per line, `#` comments:
 #   name PKG        the package named in the summary (default: the root's
 #                   directory name)
-#   jobs N          default lanes
+#   jobs N|auto     default lanes
+#   serial NAME...  tests that run ALONE, after the lanes (one that times
+#                   something, which load makes lie); reported last
 #   timing          as if -t were always given
 #   retrace off     no `sh -x` re-run (a test with side effects outside $T)
 #   nojail REASON   run without a jail, saying why (else a missing jail FAILS)
@@ -53,6 +60,11 @@
 #                   jail, and fails as TIMED OUT
 #   note TEXT       printed every run, before the summary (what this suite
 #                   does NOT cover); repeatable, one line each
+#
+# TEST_JOBS_MAX=N CAPS the lanes, whatever -j or run.conf asked: a caller
+# running several suites side by side (`mutate -j`) sets it so lanes times
+# suites stays within the cores. A cap, never a raise: a repo's `jobs 1`
+# stays 1.
 #
 # TEST_RUNNING_FILE=PATH, when set, holds the name of the test running (the
 # latest started, in lanes) and is emptied when the run ends: a caller that
@@ -68,6 +80,7 @@ _die() { printf '%s: %s\n' "$_me" "$*" >&2; exit 2; }
 # A FUNCTION, because `set --` splits each line and a function's positional
 # parameters are its own: at top level it would eat the script's arguments.
 _name=${_root##*/} _jobs=1 _time='' _retrace=1 _nojail='' _notes='' _tmo=''
+_serial=''
 _conf() {
   [ -f "$_dir/run.conf" ] || return 0
   _ln=0
@@ -81,8 +94,10 @@ _conf() {
     '#'*) ;;
     name) [ $# = 2 ] || _die "run.conf:$_ln: name wants one word"
       _name=$2 ;;
-    jobs) [ $# = 2 ] || _die "run.conf:$_ln: jobs wants a number"
+    jobs) [ $# = 2 ] || _die "run.conf:$_ln: jobs wants a number or auto"
       _jobs=$2 ;;
+    serial) [ $# -ge 2 ] || _die "run.conf:$_ln: serial wants test NAMEs"
+      shift; _serial="$_serial $*" ;;
     timing) _time=1 ;;
     retrace) [ "${2:-}" = off ] || _die "run.conf:$_ln: retrace takes off"
       _retrace= ;;
@@ -91,8 +106,6 @@ _conf() {
     timeout) case $#:${2:-} in 2:0*|2:*[!0-9]*|2:) _die \
         "run.conf:$_ln: timeout wants SECONDS >= 1" ;; 2:*) ;; *) _die \
         "run.conf:$_ln: timeout wants SECONDS >= 1" ;; esac
-      command -v timeout >/dev/null 2>&1 \
-        || _die "run.conf:$_ln: timeout needs timeout(1), which is missing"
       _tmo=$2 ;;
     note) [ $# -ge 2 ] || _die "run.conf:$_ln: note wants TEXT"
       shift; _notes="${_notes}note: $*
@@ -191,10 +204,101 @@ else
   fi
 fi
 
-# --- one test: the unit both a serial and a parallel run are made of ------
-# One output and one rc file per test, so either run is classified by the same
-# code, in the same (alphabetical) order. stdin is /dev/null: a test reading
-# the terminal hangs a run nobody is watching.
+# --- launching: a session, in the background, bounded -------------------
+# A BACKGROUND command of a non-interactive shell starts with SIGINT and
+# SIGQUIT IGNORED (POSIX), and a shell started so cannot trap them: every
+# test then lost its INT handling (scratch_lib.t read 0, not 130). dash's
+# `trap -` cannot undo it, `env --default-signal` can (GNU 8.31+, uutils
+# 0.10). Only what the background ADDED is reset: a signal the runner was
+# itself started ignoring stays ignored for its tests, as it always was.
+_dflt='' _sigs=''
+_ign=''
+if [ -r /proc/$$/status ]; then
+  while IFS= read -r _l; do
+    case $_l in SigIgn:*) _ign=${_l#SigIgn:} ;; esac
+  done < /proc/$$/status
+fi
+# The last two hex digits hold signals 1 to 8; the whitespace before the
+# mask is dropped with everything else.
+_ign=${_ign#"${_ign%??}"}
+case $_ign in [0-9a-fA-F][0-9a-fA-F]) ;; *) _ign=00 ;; esac
+[ $((0x$_ign & 2)) != 0 ] || _sigs=INT
+[ $((0x$_ign & 4)) != 0 ] || _sigs=${_sigs:+$_sigs,}QUIT
+if [ -n "$_sigs" ]; then
+  if env --default-signal="$_sigs" true 2>/dev/null; then
+    _dflt="env --default-signal=$_sigs"
+  else
+    _signote="tests start with SIG${_sigs%%,*} ignored: this env(1) has no"
+    _signote="$_signote --default-signal"
+  fi
+fi
+# _spawn KEY OUT FD3 CMD...: run CMD in a SESSION of its own, in the
+# BACKGROUND, then `wait` for it. Backgrounded because dash runs a trap only
+# once a FOREGROUND command ends: a TERM sent to the runner's pid alone
+# once waited out the running test (18s measured; forever, for a hung one).
+# The session is how its processes are found and killed without a pid
+# namespace. FD3 `keep` hands fd 3 ($_od/KEY.left) to CMD (the jailed
+# inner scan reports on it), `close` does not. Sets _r and _tp. While it
+# lives, KEY.sid (and the watchdog's KEY.wd) hold the pids `_sig` kills.
+#
+# THE WATCHDOG bounds every mode alike, so timeout(1) is not used: uutils'
+# (0.10, on dragonfly) passes its TERM to the children, but its -k KILL
+# reaches only its direct child (measured), so a TERM-ignoring child lived
+# on. At the limit the watchdog marks KEY.tmo (the marker, not an exit
+# code, says TIMED OUT: a test may exit 124 itself), TERMs the session and
+# KILLs it 5s later.
+_spawn() {   # <key> <out> <keep|close> <cmd...>
+  _k=$1 _out=$2 _f3=$3; shift 3
+  # shellcheck disable=SC2086  # $_dflt is `env --default-signal=...` or ''
+  if [ "$_f3" = keep ]; then
+    if [ -n "$_setsid" ]; then
+      ( exec setsid $_dflt "$@" ) >"$_out" 2>&1 3>"$_od/$_k.left" </dev/null &
+    else
+      ( exec $_dflt "$@" ) >"$_out" 2>&1 3>"$_od/$_k.left" </dev/null &
+    fi
+  elif [ -n "$_setsid" ]; then
+    ( exec setsid $_dflt "$@" ) >"$_out" 2>&1 3>&- </dev/null &
+  else
+    ( exec $_dflt "$@" ) >"$_out" 2>&1 3>&- </dev/null &
+  fi
+  _tp=$!
+  printf '%s\n' "$_tp" >"$_od/$_k.sid"
+  _wd=''
+  if [ -n "$_tmo" ]; then
+    # shellcheck disable=SC2016  # the watchdog's own code, in single quotes
+    _wdc='sleep "$1"; : >"$2"; kill -TERM "-$3" 2>/dev/null || kill -TERM "$3"
+      sleep 5; kill -KILL "-$3" 2>/dev/null || kill -KILL "$3"'
+    if [ -n "$_setsid" ]; then
+      ( exec setsid sh -c "$_wdc" _ "$_tmo" "$_od/$_k.tmo" "$_tp" ) \
+        >/dev/null 2>&1 &
+    else
+      ( exec sh -c "$_wdc" _ "$_tmo" "$_od/$_k.tmo" "$_tp" ) \
+        >/dev/null 2>&1 &
+    fi
+    _wd=$!
+    printf '%s\n' "$_wd" >"$_od/$_k.wd"
+  fi
+  wait "$_tp" 2>/dev/null && _r=0 || _r=$?   # no "Terminated" notice
+  # The watchdog's GROUP once it has made its session, else its pid: a
+  # fast test can end before the watchdog's setsid has run.
+  if [ -n "$_wd" ]; then
+    kill -KILL "-$_wd" 2>/dev/null || kill -KILL "$_wd" 2>/dev/null || :
+    wait "$_wd" 2>/dev/null || :
+    rm -f "$_od/$_k.wd"
+  fi
+}
+_reap() {   # <key>: the session is done with; end whatever is left in it
+  kill -KILL "-$_tp" 2>/dev/null || :
+  rm -f "$_od/$1.sid"
+}
+
+# --- one test: the unit every lane is made of -----------------------------
+# One output and one rc file per test, so any -j is classified by the same
+# code, in the same order. stdin is /dev/null: a test reading the terminal
+# hangs a run nobody is watching. UNJAILED (a VM, a host reason, a caller's
+# jail, nojail), whatever is still in the test's session 2s after it exits
+# is a leftover, and is killed. A process that starts a session of its own
+# escapes the check.
 _now() {
   _s=$(date +%s%N 2>/dev/null)
   case $_s in *[!0-9]*|'') _s=$(date +%s)000000000 ;; esac
@@ -205,60 +309,31 @@ _one() {   # <name>
   # reads which test it was in. Lanes: the most recently started.
   [ -z "${TEST_RUNNING_FILE:-}" ] || printf '%s\n' "$1" >"$TEST_RUNNING_FILE"
   _a=$(_now)
-  # shellcheck disable=SC2086  # $_tmo is digits: the split IS the command
   if [ -n "$_jail" ]; then
-    ${_tmo:+timeout -k 5 $_tmo} sh "$_jail" sh "$_dir/run" --inner "$1" \
-      >"$_od/$1.out" 2>&1 3>"$_od/$1.left" </dev/null && _r=0 || _r=$?
-  elif [ -n "$_setsid" ]; then
-    _session "$1"
+    _spawn "$1" "$_od/$1.out" keep sh "$_jail" sh "$_dir/run" --inner "$1"
   else
-    ${_tmo:+timeout -k 5 $_tmo} sh "$_dir/$1.t" \
-      >"$_od/$1.out" 2>&1 </dev/null && _r=0 || _r=$?
+    _spawn "$1" "$_od/$1.out" close sh "$_dir/$1.t"
+    [ -z "$_setsid" ] || _leftovers "$_tp" 3>"$_od/$1.left"
   fi
+  _reap "$1"
   printf '%s %s\n' "$_r" $(( ($(_now) - _a) / 1000000 )) >"$_od/$1.rc"
 }
-# UNJAILED (a VM, a host reason, a caller's jail, nojail): the test runs in
-# a SESSION of its own, so its processes can be found and killed without a
-# pid namespace. `timeout` cannot be trusted for that: uutils' (0.10, on
-# dragonfly) signals only its child, never the group (vigilance). A
-# watchdog in its own session kills the test's session at the limit;
-# whatever is still in it 2s after the test exits is a leftover, and is
-# killed. A process that starts a session of its own escapes the check.
-_session() {   # <name>; sets _r
-  ( exec setsid sh "$_dir/$1.t" ) >"$_od/$1.out" 2>&1 </dev/null &
-  _tp=$!
-  printf '%s\n' "$_tp" >"$_od/$1.sid"
-  _wd=''
-  if [ -n "$_tmo" ]; then
-    # shellcheck disable=SC2016  # the watchdog's own code, in single quotes
-    ( exec setsid sh -c 'sleep "$1"; : >"$2"; kill -TERM "-$3"
-        sleep 5; kill -KILL "-$3"' _ "$_tmo" "$_od/$1.tmo" "$_tp" ) \
-      >/dev/null 2>&1 &
-    _wd=$!
-  fi
-  wait "$_tp" 2>/dev/null && _r=0 || _r=$?   # no "Terminated" notice
-  # The watchdog's GROUP once it has made its session, else its pid: a
-  # fast test can end before the watchdog's setsid has run.
-  if [ -n "$_wd" ]; then
-    kill -KILL "-$_wd" 2>/dev/null || kill -KILL "$_wd" 2>/dev/null || :
-    wait "$_wd" 2>/dev/null || :
-  fi
-  _leftovers "$_tp" 3>"$_od/$1.left"
-  kill -KILL "-$_tp" 2>/dev/null || :
-  [ "$_r" = 0 ] || [ ! -f "$_od/$1.tmo" ] || _r=124
+# A LANE claims each test not yet claimed, in order, and runs it. The claim
+# is a `set -C` create, atomic, so two lanes never run one test and no lock
+# is needed (`mkdir` is not atomic on uutils).
+_lane() {   # <names...>
+  for _n; do
+    ( set -C; : >"$_od/$_n.claim" ) 2>/dev/null || continue
+    _one "$_n"
+  done
 }
-# `--one SCRATCH NAME` is how a parallel lane runs a test: internal.
-if [ "${1:-}" = --one ]; then
-  [ $# = 3 ] && [ -d "$2" ] || _die "--one wants SCRATCH NAME"
-  _od=$2; _one "$3"; exit 0
-fi
 
 # --- arguments ------------------------------------------------------------
-_usage='usage: sh test/run [-j N] [-t] [NAME...]'
+_usage='usage: sh test/run [-j N|auto] [-t] [NAME...]'
 _want=
 while [ $# -gt 0 ]; do
   case $1 in
-  -j) [ $# -ge 2 ] || _die "-j wants a number"; shift; _jobs=$1 ;;
+  -j) [ $# -ge 2 ] || _die "-j wants a number or auto"; shift; _jobs=$1 ;;
   -j*) _jobs=${1#-j} ;;
   -t) _time=1 ;;
   -h|--help) echo "$_usage"; exit 0 ;;
@@ -267,26 +342,84 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $_jobs in ''|0*|*[!0-9]*) _die "-j wants a number >= 1: [$_jobs]" ;; esac
+case $_jobs in
+auto) ;;
+''|0*|*[!0-9]*) _die "-j wants a number >= 1 or auto: [$_jobs]" ;;
+esac
+case ${TEST_JOBS_MAX-1} in ''|0*|*[!0-9]*)
+  _die "TEST_JOBS_MAX wants a number >= 1: [${TEST_JOBS_MAX-}]" ;;
+esac
 
 # --- which tests ----------------------------------------------------------
-_names=
+_all=
 for _t in "$_dir"/*.t; do
   [ -f "$_t" ] || continue
-  _n=${_t##*/}; _n=${_n%.t}
+  _n=${_t##*/}; _all="$_all ${_n%.t}"
+done
+# NAMEs are read LITERALLY: unquoted, `sh test/run 'a*'` was a glob,
+# expanded against the cwd before it was ever matched.
+set -f
+for _w in $_serial; do
+  case " $_all " in *" $_w "*) ;;
+    *) _die "run.conf: serial names no test: $_w" ;; esac
+done
+_par='' _ser=''
+for _n in $_all; do
   if [ -n "$_want" ]; then
     _hit=
     for _w in $_want; do case $_n in *"$_w"*) _hit=1 ;; esac; done
     [ -n "$_hit" ] || continue
   fi
-  _names="$_names $_n"
+  case " $_serial " in *" $_n "*) _ser="$_ser $_n" ;; *) _par="$_par $_n" ;;
+  esac
 done
+_names="$_par$_ser"
 for _w in $_want; do
   case " $_names " in *"$_w"*) ;; *) _die "no test matches: $_w" ;; esac
 done
+set +f
 if [ -z "$_names" ]; then
   printf 'FAIL %s: no test/*.t ran, so nothing was checked\n' "$_name"
   exit 1
+fi
+
+# --- how many lanes -------------------------------------------------------
+# `auto`: nproc (which honours CPU affinity), lowered by a cgroup v2 CPU
+# quota on this cgroup or any above it (a container's cpu.max), at least 1.
+# nproc also obeys OMP_NUM_THREADS and OMP_THREAD_LIMIT (GNU and uutils,
+# measured): OpenMP's knobs, not ours, so they are dropped for the count.
+_cores() {
+  _c=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null) || _c=''
+  case $_c in ''|0|*[!0-9]*)
+    _c=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || _c='' ;; esac
+  case $_c in ''|0|*[!0-9]*) _c=1 ;; esac
+  _cg=''
+  if [ -r /proc/self/cgroup ]; then
+    while IFS= read -r _l; do
+      case $_l in 0::*) _cg=${_l#0::} ;; esac
+    done < /proc/self/cgroup
+  fi
+  while :; do
+    _q='' _per=''
+    read -r _q _per 2>/dev/null < "/sys/fs/cgroup$_cg/cpu.max" || :
+    case $_q:$_per in
+    max:*|:*|*:|*[!0-9:]*) ;;
+    *) _qc=$(( (_q + _per - 1) / _per ))
+       [ "$_qc" -ge "$_c" ] || _c=$_qc ;;
+    esac
+    [ -n "$_cg" ] && [ "$_cg" != / ] || break
+    _cg=${_cg%/*}
+  done
+  [ "$_c" -ge 1 ] || _c=1
+  echo "$_c"
+}
+_jnote=''
+if [ "$_jobs" = auto ]; then
+  _jobs=$(_cores); _jnote="auto: $_jobs cores"
+fi
+if [ -n "${TEST_JOBS_MAX:-}" ] && [ "$_jobs" -gt "$TEST_JOBS_MAX" ]; then
+  _jnote="${_jnote:+$_jnote, }capped by TEST_JOBS_MAX=$TEST_JOBS_MAX"
+  _jobs=$TEST_JOBS_MAX
 fi
 
 # --- a scratch dir, checked before the trap is armed ----------------------
@@ -309,27 +442,30 @@ trap "rm -rf $_ODQ" EXIT
 # names what was running with its output so far, and exits 128+signo; EXIT
 # alone cleans up. A test is RUNNING when its output file exists and its rc
 # file does not, which holds for a serial run and for lanes alike.
-_streamed=''
+_shown=' ' _lp=''
 # shellcheck disable=SC2329  # invoked by the traps below
 _sig() {   # <SIG> <exit code>
   trap '' INT TERM HUP
   _sn=$1 _sc=$2 _fin=0 _run='' _wait=''
-  # The finished first, then each running test under its own header, so no
-  # finished output can read as a running test's.
+  # The lanes first, so none starts another test; then every session still
+  # registered (a test, a re-run) and every watchdog, which would otherwise
+  # outlive the run and, asleep, later signal a reused pid.
+  for _p in $_lp; do kill -KILL "$_p" 2>/dev/null || :; done
+  for _f in "$_od"/*.sid "$_od"/*.wd; do
+    read -r _ss 2>/dev/null < "$_f" || continue
+    kill -KILL "-$_ss" 2>/dev/null || kill -KILL "$_ss" 2>/dev/null || :
+  done
+  # The finished (those not yet shown), then each running test under its
+  # own header, so no finished output can read as a running test's.
   for _n in $_names; do
     if [ -f "$_od/$_n.rc" ]; then
       _fin=$((_fin + 1))
-      [ -n "$_streamed" ] || cat "$_od/$_n.out" 2>/dev/null
+      case $_shown in *" $_n "*) ;; *) cat "$_od/$_n.out" 2>/dev/null ;; esac
     elif [ -f "$_od/$_n.out" ]; then
       _run="$_run $_n"
     else
       _wait="$_wait $_n"
     fi
-  done
-  # An unjailed test's session would outlive the run: end it.
-  for _n in $_run; do
-    read -r _ss 2>/dev/null < "$_od/$_n.sid" || continue
-    kill -KILL "-$_ss" 2>/dev/null || :
   done
   for _n in $_run; do
     printf '\n--- %s was RUNNING; its output so far:\n' "$_n"
@@ -347,47 +483,73 @@ trap '_sig TERM 143' TERM
 trap '_sig HUP 129' HUP
 
 # --- run them -------------------------------------------------------------
-[ -z "$_how" ] || printf 'note: %s\n' "$_how"
-# `xargs -P` is not POSIX: proven by USING it, and a box without it runs
-# serially (said), rather than not at all.
-if [ "$_jobs" -gt 1 ] && ! printf 'x\n' | xargs -P 2 -I{} true 2>/dev/null
-then
-  printf 'note: xargs -P is missing; running serially\n'
-  _jobs=1
-fi
-if [ "$_jobs" -gt 1 ]; then
-  # shellcheck disable=SC2086  # the split IS the list, one name per lane
-  printf '%s\n' $_names \
-    | xargs -P "$_jobs" -I{} sh "$_dir/run" --one "$_od" {}
-else
-  # SERIAL OUTPUT STREAMS, each test's as it finishes, so a run watched at a
-  # desk shows where it is; lanes print at the end, in the same order.
-  _streamed=1
-  for _n in $_names; do
-    _one "$_n"
-    cat "$_od/$_n.out" 2>/dev/null
-    [ -z "$_time" ] || { read -r _r _ms 2>/dev/null < "$_od/$_n.rc"
-      printf '  (%s: %d.%03ds)\n' "$_n" $((_ms / 1000)) $((_ms % 1000)); }
+# _phase LANES NAMES...: ONE lane is this shell, running each test and
+# showing it (no polling: `_spawn`'s wait is what a signal interrupts).
+# More run in the background while this shell SHOWS each test's output in
+# order as soon as it and every test before it have finished. A lane that
+# died leaves its test unfinished: once no lane lives, the rest are shown
+# as they are and classified as lost, never waited on.
+_live() {   # <pid>: alive and not a zombie (a dead lane not yet reaped)
+  kill -0 "$1" 2>/dev/null || return 1
+  read -r _st 2>/dev/null < "/proc/$1/stat" || return 0
+  _st=${_st##*) }
+  [ "${_st%% *}" != Z ]
+}
+_show() {   # <name>
+  cat "$_od/$1.out" 2>/dev/null
+  _shown="$_shown$1 "
+  [ -n "$_time" ] || return 0
+  read -r _r _ms 2>/dev/null < "$_od/$1.rc" || return 0
+  printf '  (%s: %d.%03ds)\n' "$1" $((_ms / 1000)) $((_ms % 1000))
+}
+_phase() {   # <lanes> <names...>
+  _pl=$1; shift
+  [ $# -gt 0 ] || return 0
+  [ "$_pl" -le $# ] || _pl=$#
+  if [ "$_pl" = 1 ]; then
+    for _n; do _one "$_n"; _show "$_n"; done
+    return 0
+  fi
+  _i=0
+  while [ "$_i" -lt "$_pl" ]; do
+    ( _lane "$@" ) &
+    _lp="$_lp $!"; _i=$((_i + 1))
   done
-fi
+  for _n; do
+    while [ ! -f "$_od/$_n.rc" ]; do
+      _up=''
+      for _p in $_lp; do ! _live "$_p" || { _up=1; break; }; done
+      [ -n "$_up" ] || break
+      sleep 0.1
+    done
+    _show "$_n"
+  done
+  for _p in $_lp; do wait "$_p" 2>/dev/null || :; done
+  _lp=''
+}
+[ -z "$_how" ] || printf 'note: %s\n' "$_how"
+[ -z "$_jnote" ] || printf 'note: %s lanes (%s)\n' "$_jobs" "$_jnote"
+[ -z "${_signote:-}" ] || printf 'note: %s\n' "$_signote"
+# shellcheck disable=SC2086  # the split IS the list of names
+_phase "$_jobs" $_par
+# shellcheck disable=SC2086  # the split IS the list of names
+_phase 1 $_ser
 [ -z "${TEST_RUNNING_FILE:-}" ] || : >"$TEST_RUNNING_FILE"
 
 # --- classify, in order ---------------------------------------------------
 _ok=0 _skip=0 _bad='' _quiet='' _slow='' _unj=''
 for _n in $_names; do
-  [ -n "$_streamed" ] || cat "$_od/$_n.out" 2>/dev/null
   read -r _r _ms 2>/dev/null < "$_od/$_n.rc" || { _r=lost; _ms=0; }
-  [ -n "$_streamed" ] || [ -z "$_time" ] || printf '  (%s: %d.%03ds)\n' \
-    "$_n" $((_ms / 1000)) $((_ms % 1000))
   _slow="$_slow$_ms $_n
 "
   _v=$(grep -E '^(ok|skip|SKIP|FAIL)([ :]|$)' "$_od/$_n.out" | tail -1)
   # A timeout and a leftover are decided FIRST: either can come with an exit
-  # status and a verdict that would otherwise read as a pass.
-  case $_tmo:$_r in
-  ?*:124|?*:137) _bad="$_bad$_n: TIMED OUT after ${_tmo}s (run.conf timeout)
-"; continue ;;
-  esac
+  # status and a verdict that would otherwise read as a pass. The watchdog's
+  # marker decides a timeout, not an exit code: a test may exit 124 itself.
+  if [ "$_r" != 0 ] && [ -f "$_od/$_n.tmo" ]; then
+    _bad="$_bad$_n: TIMED OUT after ${_tmo}s (run.conf timeout)
+"; continue
+  fi
   _lf=''
   [ ! -s "$_od/$_n.left" ] || read -r _lf < "$_od/$_n.left" || :
   case $_lf in
@@ -417,16 +579,22 @@ done
 
 # --- where the quiet ones died --------------------------------------------
 # ONLY ON THE FAILURE PATH, so a green run pays nothing, and SERIAL, since a
-# silent death is exactly where contention is a suspect.
+# silent death is exactly where contention is a suspect. BOUNDED like a
+# test (run.conf timeout, else 300s) and its session ended after: a test
+# that died quietly once can hang the second time, after every test is done.
 if [ -n "$_quiet" ] && [ -n "$_retrace" ]; then
+  _tmo=${_tmo:-300}
   for _n in $_quiet; do
     printf '\n--- %s died without a verdict; last 15 lines of sh -x:\n' "$_n"
     if [ -n "$_jail" ]; then
-      sh "$_jail" sh -x "$_dir/$_n.t" >"$_od/$_n.x" 2>&1 </dev/null
+      _spawn "$_n.x" "$_od/$_n.x" close sh "$_jail" sh -x "$_dir/$_n.t"
     else
-      sh -x "$_dir/$_n.t" >"$_od/$_n.x" 2>&1 </dev/null
+      _spawn "$_n.x" "$_od/$_n.x" close sh -x "$_dir/$_n.t"
     fi
+    _reap "$_n.x"
     tail -15 "$_od/$_n.x"
+    [ ! -f "$_od/$_n.x.tmo" ] \
+      || printf '(the re-run was stopped at %ss)\n' "$_tmo"
   done
   # shellcheck disable=SC2016  # the backticks and $(...) are the text
   printf '\nThe usual cause is `set -e` plus an unguarded $(...) or a\n'

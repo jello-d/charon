@@ -4,10 +4,10 @@ test/conventions.t  shared-notes  _conventions.t
   sha256 9b761959a0b176c949590857c237ba722d6045e3d21616abe39ffda9fb1dbbaf
   mode exec
 test/jail  agent-tools  lib/test/jail
-  sha256 90897df1a936e4aa82c7e3959e16a340613c1c2a902672a473ea096cedbfc13a
+  sha256 4a396412c6b06a8e30e53d11432f438fbb10dcb2bb453772b9f026fd6b3a9473
   mode exec
 test/run  agent-tools  lib/test/run
-  sha256 93ca7f3b69f85d4932860103f841dee3bc84ffbb08bbe9ef025cfeecf797f575
+  sha256 a795bd965f267e67f24005faa6870374904756b8c3fe18e22295a63a2552b3d2
 test/scratch_lib  agent-tools  lib/test/scratch_lib
   sha256 b1af801528166ec63a5e36ea92c0c56ec444707579720e116be245a6e5de78ea
 lib/deps_lib  shared-notes  _deps_lib
