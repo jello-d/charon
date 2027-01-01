@@ -108,8 +108,11 @@ _conf
 # processes: pid 1 (the jail's init), this shell and whatever the test left.
 # BUILTINS ONLY in the scan (a glob, `read`), so it forks nothing that
 # would list itself.
-_left() {
-  _keep=' ' _p=$$
+# `_left SID` instead lists the processes of session SID: how an UNJAILED
+# test is checked (it runs in a session of its own).
+_left() {   # [sid]
+  _sid=${1:-} _keep=' ' _p=$$
+  [ -z "$_sid" ] || _p=0
   while [ "$_p" -gt 0 ]; do
     _keep="$_keep$_p "
     read -r _st 2>/dev/null < "/proc/$_p/stat" || break
@@ -124,18 +127,24 @@ _left() {
     case $_keep in *" $_q "*) continue ;; esac
     read -r _st 2>/dev/null < "$_d/stat" || continue
     _c=${_st#*\(}; _c=${_c%\)*}
-    _s=${_st##*) }; _s=${_s%% *}
+    _s=${_st##*) }
+    if [ -n "$_sid" ]; then
+      # shellcheck disable=SC2086  # the split IS the parse
+      set -- $_s
+      [ "${4:-}" = "$_sid" ] || continue
+    fi
+    _s=${_s%% *}
     [ "$_s" = Z ] || _out="$_out $_c (pid $_q),"
   done
 }
 # A GRACE of 2s, polled: a killed loop's current `sleep 1` outlives it by up
 # to a second (isfresh.t, psgrep.t), which ends on its own and is no hazard.
 # A clean test pays nothing; what is alive after the grace is reported.
-_leftovers() {
+_leftovers() {   # [sid]
   _i=0
-  _left
+  _left "$@"
   while [ -n "$_out" ] && [ "$_i" -lt 20 ]; do
-    sleep 0.1; _i=$((_i + 1)); _left
+    sleep 0.1; _i=$((_i + 1)); _left "$@"
   done
   [ -z "$_out" ] || printf '%s\n' "${_out%,}" >&3
 }
@@ -163,10 +172,14 @@ fi
 # unless run.conf says why it cannot (and the reason is printed every run).
 # TEST_JAILED says a caller already decided (a VM, a host-reason run, or a
 # jail around the whole run): the tests then share it, which is said too.
-_jail='' _how=''
+_jail='' _how='' _setsid=''
+_lchk="leftovers are NOT checked (no setsid here)"
+if command -v setsid >/dev/null 2>&1; then
+  _setsid=1 _lchk="leftovers are checked in each test's own session only"
+fi
 if [ -n "${TEST_JAILED:-}" ]; then
   _how="already jailed (TEST_JAILED=$TEST_JAILED): tests share it, so"
-  _how="$_how leftovers are not checked"
+  _how="$_how $_lchk"
 else
   for _j in "$_dir/jail" "$_root/lib/test/jail"; do
     [ -f "$_j" ] && { _jail=$_j; break; }
@@ -174,7 +187,7 @@ else
   if [ -z "$_jail" ]; then
     [ -n "$_nojail" ] || _die "no jail (test/jail): vendor agent-tools'
   lib/test/jail, or declare \`nojail REASON\` in test/run.conf"
-    _how="running WITHOUT a jail: $_nojail; leftovers are not checked"
+    _how="running WITHOUT a jail: $_nojail; $_lchk"
   fi
 fi
 
@@ -196,11 +209,43 @@ _one() {   # <name>
   if [ -n "$_jail" ]; then
     ${_tmo:+timeout -k 5 $_tmo} sh "$_jail" sh "$_dir/run" --inner "$1" \
       >"$_od/$1.out" 2>&1 3>"$_od/$1.left" </dev/null && _r=0 || _r=$?
+  elif [ -n "$_setsid" ]; then
+    _session "$1"
   else
     ${_tmo:+timeout -k 5 $_tmo} sh "$_dir/$1.t" \
       >"$_od/$1.out" 2>&1 </dev/null && _r=0 || _r=$?
   fi
   printf '%s %s\n' "$_r" $(( ($(_now) - _a) / 1000000 )) >"$_od/$1.rc"
+}
+# UNJAILED (a VM, a host reason, a caller's jail, nojail): the test runs in
+# a SESSION of its own, so its processes can be found and killed without a
+# pid namespace. `timeout` cannot be trusted for that: uutils' (0.10, on
+# dragonfly) signals only its child, never the group (vigilance). A
+# watchdog in its own session kills the test's session at the limit;
+# whatever is still in it 2s after the test exits is a leftover, and is
+# killed. A process that starts a session of its own escapes the check.
+_session() {   # <name>; sets _r
+  ( exec setsid sh "$_dir/$1.t" ) >"$_od/$1.out" 2>&1 </dev/null &
+  _tp=$!
+  printf '%s\n' "$_tp" >"$_od/$1.sid"
+  _wd=''
+  if [ -n "$_tmo" ]; then
+    # shellcheck disable=SC2016  # the watchdog's own code, in single quotes
+    ( exec setsid sh -c 'sleep "$1"; : >"$2"; kill -TERM "-$3"
+        sleep 5; kill -KILL "-$3"' _ "$_tmo" "$_od/$1.tmo" "$_tp" ) \
+      >/dev/null 2>&1 &
+    _wd=$!
+  fi
+  wait "$_tp" 2>/dev/null && _r=0 || _r=$?   # no "Terminated" notice
+  # The watchdog's GROUP once it has made its session, else its pid: a
+  # fast test can end before the watchdog's setsid has run.
+  if [ -n "$_wd" ]; then
+    kill -KILL "-$_wd" 2>/dev/null || kill -KILL "$_wd" 2>/dev/null || :
+    wait "$_wd" 2>/dev/null || :
+  fi
+  _leftovers "$_tp" 3>"$_od/$1.left"
+  kill -KILL "-$_tp" 2>/dev/null || :
+  [ "$_r" = 0 ] || [ ! -f "$_od/$1.tmo" ] || _r=124
 }
 # `--one SCRATCH NAME` is how a parallel lane runs a test: internal.
 if [ "${1:-}" = --one ]; then
@@ -280,6 +325,11 @@ _sig() {   # <SIG> <exit code>
     else
       _wait="$_wait $_n"
     fi
+  done
+  # An unjailed test's session would outlive the run: end it.
+  for _n in $_run; do
+    read -r _ss 2>/dev/null < "$_od/$_n.sid" || continue
+    kill -KILL "-$_ss" 2>/dev/null || :
   done
   for _n in $_run; do
     printf '\n--- %s was RUNNING; its output so far:\n' "$_n"
