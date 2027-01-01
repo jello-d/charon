@@ -252,6 +252,38 @@ rm -f "$FRESH_D"
 # 2d. IT IS IDEMPOTENT, and says so rather than failing.
 do_sweep >/dev/null 2>&1 || fail "a second do_sweep with nothing to do failed"
 
+# 2d-bis. THE DIRECTORY FORM. Creating a directory, unison writes a whole
+# `.unison.<name>.<hash>.unison.tmp/` tree; stranded, it sat on Drive and in
+# every cache (2026-12-31) because every consumer here matched files only.
+# Old: counted (its files' bytes), swept whole. Young inside (another node may
+# still be filling it): left. A real directory holding a temp: only the temp
+# goes, and a temp-named thing is all remove_crumb will delete.
+_dt="$T/mnt/Media/.unison.Unknown.79face.unison.tmp"
+mkdir -p "$_dt/tx (12)"; printf 'abc' > "$_dt/tx (12)/a.txt"
+printf 'de' > "$_dt/tx (12)/b.opf"
+_dy="$T/cache/Media/.unison.Busy.cf1a18.unison.tmp"
+mkdir -p "$_dy/inner"; printf 'z' > "$_dy/inner/growing.bin"
+mkdir -p "$T/cache/Media/Real Dir"; printf 'keep' > "$T/cache/Media/Real Dir/k"
+touch -d '30 days ago' "$_dt/tx (12)/a.txt" "$_dt/tx (12)/b.opf" \
+  "$_dt/tx (12)" "$_dt" "$_dy" "$_dy/inner"
+touch -d '30 days ago' "$T/cache/Media/Real Dir/k" "$T/cache/Media/Real Dir"
+# shellcheck disable=SC2046
+set -- $(crumb_tally)
+[ "$1" = 1 ] || fail "crumb_tally counted $1 directory temps, expected the 1"\
+  "aged one (the one with a young file inside is still live)"
+[ "$2" = 5 ] || fail "a directory temp tallied $2 bytes, expected its files' 5"
+do_sweep >/dev/null 2>&1 || fail "do_sweep failed on a directory temp"
+[ -e "$_dt" ] && fail "the aged directory temp survived the sweep"
+[ -f "$_dy/inner/growing.bin" ] || fail "the sweep removed a directory temp"\
+  "with a YOUNG file inside, which another node may still be writing"
+[ -f "$T/cache/Media/Real Dir/k" ] || fail "the sweep touched a real directory"
+remove_crumb "$T/cache/Media/Real Dir" 2>/dev/null \
+  && fail "remove_crumb deleted a directory not named like a temp" || :
+[ -f "$T/cache/Media/Real Dir/k" ] || fail "remove_crumb emptied a real dir"
+remove_crumb "$_dy" || fail "remove_crumb could not remove a directory temp"
+[ -e "$_dy" ] && fail "remove_crumb left the directory temp behind"
+rm -f "$T/cache/Media/Real Dir/k"; rmdir "$T/cache/Media/Real Dir"
+
 # 2e. IT REFUSES TO RUN UNDER A HELD SYNC LOCK. A pass in flight owns its
 # temps, and pulling a live resume point out from under it is the one way this
 # verb could do harm. EX_SKIP, not a failure: the caller retries later.

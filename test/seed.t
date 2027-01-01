@@ -300,6 +300,10 @@ if [ -n "$_realrclone" ]; then
   printf 'x' > "$RB/src/.unison.root.psp.aaa.unison.tmp"
   printf 'x' > "$RB/src/deep/.unison.mid file.psp.bbb.unison.tmp"
   printf 'x' > "$RB/src/deep/deeper/.unison.deep.psp.ccc.unison.tmp"
+  # ...and the DIRECTORY form, which a file pattern alone lets through whole
+  # (the seed copied one into every cache, 2026-12-31)
+  mkdir -p "$RB/src/deep/.unison.Unknown.ddd.unison.tmp/tx (12)"
+  printf 'x' > "$RB/src/deep/.unison.Unknown.ddd.unison.tmp/tx (12)/t.txt"
   mkdir -p "$RB/src/$PROBE_DIR_NAME" "$RB/src/deep/$PROBE_DIR_NAME"
   printf 'x' > "$RB/src/$PROBE_DIR_NAME/p.txt"
   printf 'x' > "$RB/src/deep/$PROBE_DIR_NAME/p.txt"

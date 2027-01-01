@@ -68,7 +68,9 @@ than
 .B CRUMB_AGE_MIN
 minutes (default 1440, one day) are removed, because a recent one may be the
 live resume point of an interrupted transfer, and on a shared remote it may
-belong to another machine. Runs under the sync lock and does nothing while a
+belong to another machine. A temp is a file, or a whole directory when the
+path being created is a directory; a directory temp is as old as its youngest
+entry and is removed whole. Runs under the sync lock and does nothing while a
 pass is in flight.
 .B -n
 .RB ( --dry-run )

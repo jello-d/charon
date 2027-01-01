@@ -1678,7 +1678,7 @@ path_crumbs() {   # <root> <relative-path>
   _pcdir=$1/$(dirname -- "$2")
   [ -d "$_pcdir" ] || return 0
   for _pcc in "$_pcdir"/.unison.*.unison.tmp; do
-    [ -f "$_pcc" ] || continue
+    [ -e "$_pcc" ] || continue
     # .unison.<name>.<hash>.unison.tmp -> <name>, with the hash being the LAST
     # dot-component (a name of its own may well contain dots).
     _pcm=$(basename -- "$_pcc"); _pcm=${_pcm#.unison.}
@@ -1696,7 +1696,7 @@ sweep_path_crumbs() {   # <mount-root> <cache-root> <relative-path> [reason]
     # had its chances and is in the way). Logging both as "settled" would
     # describe the second one as the opposite of what it is.
     path_crumbs "$_spr" "$3" | while IFS= read -r _spc; do
-      if rm -f -- "$_spc" 2>/dev/null; then
+      if remove_crumb "$_spc"; then
         log_info "${4:-settled} '$3': removed transfer temp $_spc"
       else
         log_warn "${4:-settled} '$3': could NOT remove $_spc"
@@ -2088,9 +2088,45 @@ sweep_settled() {   # <profile> <paths, newline separated> [reason]
 # reaches for the environment cannot be tested across its own boundary, and this
 # one's boundary is the difference between deleting litter and deleting a live
 # resume point.
+# Both forms: a FILE temp, and the DIRECTORY temp unison writes when the path
+# it creates is a directory. A directory temp is pruned (nothing inside it is
+# a separate temp) and is as young as its YOUNGEST entry: on the mount side
+# another node may still be filling it, and its own mtime does not move when a
+# file deep inside grows.
 crumbs_in() {   # <root> <age-minutes>
   [ -d "$1" ] || return 0
-  find "$1" -type f -name "$CRUMB_GLOB" -mmin "+$2" 2>/dev/null
+  find "$1" -name "$CRUMB_GLOB" -prune -mmin "+$2" -print 2>/dev/null \
+    | while IFS= read -r _cic; do
+        if [ -d "$_cic" ] && [ ! -L "$_cic" ] \
+           && [ -n "$(find "$_cic" -mmin "-$2" -print 2>/dev/null \
+                      | head -n 1)" ]; then
+          continue
+        fi
+        printf '%s\n' "$_cic"
+      done
+}
+
+# Bytes under a path: a file's size, or the sum of the files in a directory.
+path_bytes() {   # <path>
+  find "$1" -type f -printf '%s\n' 2>/dev/null \
+    | awk '{ n += $1 } END { print n + 0 }'
+}
+
+# Remove ONE transfer temp, of either form. The NAME is checked here, not
+# trusted from the caller, because the directory form is a recursive delete:
+# nothing that is not named like a temp can reach `find -delete`.
+remove_crumb() {   # <path>
+  case ${1##*/} in
+    $CRUMB_GLOB) : ;;
+    *) log_error "refusing to remove '$1': not named like a unison temp"
+       return 1 ;;
+  esac
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    find "$1" -depth -delete 2>/dev/null || :
+    [ ! -e "$1" ]
+  else
+    rm -f -- "$1" 2>/dev/null
+  fi
 }
 
 # Both roots of every profile named, or of all of them. Scoped to the
@@ -2111,7 +2147,7 @@ tally_paths() {
   _tpn=0; _tpb=0
   while IFS= read -r _tpf; do
     [ -n "$_tpf" ] || continue
-    _tps=$(stat -c %s "$_tpf" 2>/dev/null) || _tps=0
+    _tps=$(path_bytes "$_tpf")
     _tpn=$((_tpn + 1)); _tpb=$((_tpb + _tps))
   done
   printf '%s %s' "$_tpn" "$_tpb"
@@ -2178,13 +2214,13 @@ do_sweep() {   # [-n|--dry-run] [profile]
   _swn=0; _swb=0; _swf=0
   while IFS= read -r _swc; do
     [ -n "$_swc" ] || continue
-    _sws=$(stat -c %s "$_swc" 2>/dev/null) || _sws=0
+    _sws=$(path_bytes "$_swc")
     if [ -n "$_swd" ]; then
       # log_warn, not log_info: charon-sync pins LOG_LEVEL 2, and a dry run
       # whose whole output is suppressed answers the question with silence.
       log_warn "sweep: WOULD remove $_swc ($_sws bytes)"
       _swn=$((_swn + 1)); _swb=$((_swb + _sws))
-    elif rm -f -- "$_swc" 2>/dev/null; then
+    elif remove_crumb "$_swc"; then
       log_info "sweep: removed $_swc ($_sws bytes)"
       _swn=$((_swn + 1)); _swb=$((_swb + _sws))
     else

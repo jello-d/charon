@@ -535,6 +535,20 @@ sweep_path_crumbs "$T/mnt" "$T/cch" 'd/with spaces.psp'
   || fail "sweep_path_crumbs removed ANOTHER path's crumb"
 [ -f "$T/mnt/d/real.png" ] \
   || fail "sweep_path_crumbs removed real content"
+# THE DIRECTORY FORM: creating a directory, unison's temp is a whole tree.
+# A per-path cleanup that matched files only left it stranded on Drive and in
+# every cache (2026-12-31), beside a real directory it must not touch.
+mkdir -p "$T/mnt/d/.unison.Unknown.fff666.unison.tmp/tx (12)" \
+         "$T/cch/d/Unknown/tx (12)"
+_mk "$T/mnt/d/.unison.Unknown.fff666.unison.tmp/tx (12)/a.txt"
+_mk "$T/cch/d/Unknown/tx (12)/a.txt"
+[ "$(path_crumbs "$T/mnt" 'd/Unknown' | wc -l)" = 1 ] \
+  || fail "path_crumbs did not find a DIRECTORY temp for 'd/Unknown'"
+sweep_path_crumbs "$T/mnt" "$T/cch" 'd/Unknown'
+[ -e "$T/mnt/d/.unison.Unknown.fff666.unison.tmp" ] \
+  && fail "a directory temp was not removed for its settled path"
+[ -f "$T/cch/d/Unknown/tx (12)/a.txt" ] \
+  || fail "removing a directory temp touched the real directory beside it"
 # A missing directory is not an error.
 sweep_path_crumbs "$T/mnt" "$T/cch" 'nope/gone.txt' \
   || fail "sweep_path_crumbs failed on a path whose directory does not exist"

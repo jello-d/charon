@@ -117,7 +117,12 @@ source_get() {   # <source> <KEY>
 # very patterns the prf declares as never-content. Harmless in itself (both ends
 # ignore them) but it is asserted-vs-actual drift, and the moment anyone removes
 # an ignore the litter becomes live data.
-CRUMB_GLOB='.unison.*.unison.tmp'   # unison's transfer temps (a FILE glob)
+# unison's transfer temps. A FILE for a file, but a whole DIRECTORY when the
+# path being created is a directory (measured 2026-12-31: a stranded
+# `.unison.Unknown.<hash>.unison.tmp/` on Drive and in every cache). Every
+# consumer handles both forms: rclone needs a second, `/**`, pattern for the
+# directory form, find matches both, removal checks the name first.
+CRUMB_GLOB='.unison.*.unison.tmp'
 PROBE_DIR_NAME=.charon-probe        # the trait probe's scratch (a DIRECTORY)
 # The freshness probe's file (charon-source freshness). A FILE at the remote's
 # ROOT rather than anything in a folder, because the root always exists and
@@ -177,7 +182,8 @@ TWIN_GLOB_N='*(conflict #*_on_????-??-??)*'
 #     older charon, or by a node that has not taken this fix yet, must not be
 #     pulled DOWN into a cache that is now ignoring it.
 never_content_excludes() {
-  printf '%s\n' "--exclude" "$CRUMB_GLOB" "--exclude" "$PROBE_DIR_NAME/**" \
+  printf '%s\n' "--exclude" "$CRUMB_GLOB" "--exclude" "$CRUMB_GLOB/**" \
+                "--exclude" "$PROBE_DIR_NAME/**" \
                 "--exclude" "$TWIN_GLOB"  "--exclude" "$TWIN_GLOB_N" \
                 "--exclude" "$FRESH_GLOB"
 }
