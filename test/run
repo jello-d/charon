@@ -528,6 +528,13 @@ _phase() {   # <lanes> <names...>
   _lp=''
 }
 [ -z "$_how" ] || printf 'note: %s\n' "$_how"
+# The lanes that will START: never more than the tests to run in them.
+# shellcheck disable=SC2086  # the split IS the count
+set -- $_par
+if [ "$#" -lt "$_jobs" ] && [ "$_jobs" -gt 1 ]; then
+  _jnote="${_jnote:+$_jnote, }$# tests"
+  _jobs=$(( $# > 1 ? $# : 1 ))
+fi
 [ -z "$_jnote" ] || printf 'note: %s lanes (%s)\n' "$_jobs" "$_jnote"
 [ -z "${_signote:-}" ] || printf 'note: %s\n' "$_signote"
 # shellcheck disable=SC2086  # the split IS the list of names
